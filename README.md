@@ -1,43 +1,40 @@
-# Global Talent Club platform trial
+# Global Talent Club: profile check (version 2)
 
-Trial build of the Global Talent intake platform, law firm portal and CRM, in one page (`index.html`), plus a small lookup service (`worker.js`) that runs on Cloudflare.
+One page (`index.html`) that takes a person from their LinkedIn and CV to an organised evidence file for the UK Global Talent visa (digital technology), plus the API that runs on Cloudflare (`worker.js`).
 
-Live page: https://hylaspart.github.io/gtc-platform/
+- Live page: https://hylaspart.github.io/gtc-platform/
+- Adviser view: https://hylaspart.github.io/gtc-platform/?adviser (Google accounts listed in `ADMIN_EMAILS`)
+- Previous version: `v1.html`
 
-## What fills itself in
+## The flow
 
-- **Sign-up:** Google sign-in gives the client's name, email and photo. Email sign-up is the fallback.
-- **About you:** the client pastes their LinkedIn link. The profile (roles, education, awards, publications, certificates, languages) is read automatically and the field is suggested from it. A CV upload is the fallback.
-- **Referees:** the client pastes each referee's LinkedIn link. Name, role, organisation, country and UK status fill in. If both worked at the same organisation, "known since" and "how they know your work" fill in too.
-- **Evidence:** the client drops in files or pastes links. Title, category, language, source and date fill in, and each item gets a format check and a relevance check.
+1. **Profile in:** LinkedIn link and/or CV (PDF, Word, text; read in the browser), plus optional links.
+2. **Club comparison:** members with a similar background (needs `MATCH_API`; shows a placeholder until connected).
+3. **Proceed:** Google sign-in and consent to the web search. The case is saved in the database.
+4. **Research:** Claude with web search looks for talks, press, code, products, company records, research and awards, filters namesakes, and keeps only links it saw in the search results.
+5. **Is this you?:** the person confirms or rejects each find and can add links.
+6. **Evidence map:** confirmed items filed under the mandatory and optional criteria and the business connection, with the 10-document limit and a five-year flag.
+7. **Fill the gaps:** documents the CV suggests the person has; "I can provide this", "I can't" or upload now.
+8. **Referees:** LinkedIn links checked against the letter requirements and house rules (seniority, product-led company, 12 months, different organisations).
+9. **Result:** documents in place, referee status, questions for the call, a call request, and the case file.
 
-Field matching and evidence checks use keyword rules by default. Adding a Claude API key to the Worker switches them to Claude.
+The page never says a criterion is met and never gives a probability. A regulated adviser assesses the case.
 
-## The lookup service (worker.js)
+## Cloudflare setup (Worker `gtc-api`)
 
-The page is public, so it cannot hold secret keys. `worker.js` runs on Cloudflare Workers and holds them instead:
-
-| Setting in Cloudflare | Type | What it is |
+| Setting | Type | What it is |
 |---|---|---|
-| `APIFY_TOKEN` | Secret | Apify API token. Needed for LinkedIn reading. |
-| `GOOGLE_CLIENT_ID` | Text | The Google OAuth Client ID. When set, only signed-in users can run lookups. |
-| `ALLOWED_ORIGINS` | Text | `https://hylaspart.github.io` |
-| `ANTHROPIC_API_KEY` | Secret, optional | Turns on Claude for field matching and evidence checks. |
+| `DB` | D1 binding | Database `gtc-db`. Tables are created on first use. |
+| `FILES_KV` | KV binding | Namespace `gtc-files` (EU) for uploads. An R2 bucket bound as `FILES` is used instead if present. |
+| `APIFY_TOKEN` | Secret | Apify token for LinkedIn reading. |
+| `ANTHROPIC_API_KEY` | Secret | Claude API key for the profile merge, research, gap prompts and referee checks. |
+| `GOOGLE_CLIENT_ID` | Text | Google OAuth Client ID. |
+| `ALLOWED_ORIGINS` | Text | `https://hylaspart.github.io` (add `https://visa.tlnt.one` when the page moves). |
+| `ADMIN_EMAILS` | Text | Comma-separated Google emails for the adviser view. |
+| `MATCH_API` | Text, optional | URL of the member-match service. |
 
-LinkedIn profiles are read with the Apify actor `harvestapi~linkedin-profile-scraper` (no cookies, about $4 per 1,000 profiles).
+Daily limits: per IP for LinkedIn, profile and match; per account for research (4), gap prompts, referee checks and uploads.
 
-## Connecting the page
+## Data
 
-The two public values go in `CONFIG` at the top of the script in `index.html`:
-
-- `googleClientId`: the Google OAuth Client ID (its authorised JavaScript origin must be `https://hylaspart.github.io`)
-- `apiBase`: the Worker address, for example `https://gtc-api.yourname.workers.dev`
-
-To test before editing the file, paste them in CRM > Setup. They are then saved in that browser only.
-
-## Still simulated
-
-- Emails are logged in the CRM outbox instead of being sent.
-- Data is saved in each visitor's browser (localStorage and IndexedDB), not in a shared database. Use "Reset demo data" in the CRM to start again.
-
-Not for real client data.
+Profile, finds, map, referees and call requests are stored per case in D1; uploads in KV. See `privacy.html`.

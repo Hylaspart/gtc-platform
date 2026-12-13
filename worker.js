@@ -1,30 +1,58 @@
 /**
- * Global Talent Club platform: lookup proxy (Cloudflare Worker)
+ * Global Talent Club platform API, version 2 (Cloudflare Worker)
  *
- * What it does
- *   GET  /health    -> which services are switched on (no sign-in needed)
- *   POST /linkedin  -> {url} reads a public LinkedIn profile through Apify and returns a clean profile
- *   POST /meta      -> {url} reads a web page and returns its title, source, date and language
- *   POST /ai        -> {prompt, tier} optional, only if ANTHROPIC_API_KEY is set
+ * Public (no sign-in, limited per IP per day)
+ *   GET  /health     which services are switched on
+ *   POST /linkedin   {url} reads a public LinkedIn profile through Apify
+ *   POST /profile    {linkedin, cvText, links} merges LinkedIn and CV into one profile (Claude)
+ *   POST /match      {profile} member comparison, only if MATCH_API is set
  *
- * Settings (Cloudflare dashboard: Worker > Settings > Variables and Secrets)
- *   APIFY_TOKEN        Secret. Your Apify API token. Required for /linkedin.
- *   GOOGLE_CLIENT_ID   Text. Your Google OAuth Client ID. When set, every lookup needs a signed-in Google user.
- *   ALLOWED_ORIGINS    Text. Comma-separated sites allowed to call this Worker. Default: https://hylaspart.github.io
- *   APIFY_ACTOR        Text, optional. Default: harvestapi~linkedin-profile-scraper
- *   ANTHROPIC_API_KEY  Secret, optional. Turns on /ai (Claude) for field matching and evidence checks.
- *   AI_MODEL_QUICK, AI_MODEL_DEFAULT  Text, optional. Claude model names.
+ * Signed in with Google
+ *   POST /case/load      the user's current case
+ *   POST /case/save      {data, fresh} saves the case (fresh = start a new case)
+ *   POST /case/submit    {times, phone} asks for a call
+ *   POST /research       web research about the user (Claude + web search), saved to the case
+ *   POST /gaps           evidence the CV suggests the user may have
+ *   POST /referee        {url, relation, since, topic, others} reads and checks a referee's profile
+ *   POST /meta           {url} title, site and date of a web page
+ *   POST /upload         raw file body, headers X-File-Name (URI-encoded), Content-Type
+ *   POST /file           {id} downloads one of the user's files
  *
- * The keys never leave Cloudflare. The page only ever sees the results.
+ * Admins (emails in ADMIN_EMAILS)
+ *   POST /admin/cases    list of cases
+ *   POST /admin/case     {id} one case
+ *   POST /admin/status   {id, status} pipeline status
+ *   POST /admin/file     {id} any file
+ *
+ * Bindings (Worker > Settings > Bindings)
+ *   DB        D1 database. Required. Tables are created on first use.
+ *   FILES     R2 bucket, optional. Used for uploads if present.
+ *   FILES_KV  KV namespace, optional. Used for uploads if there is no R2 bucket.
+ *
+ * Variables and secrets (Worker > Settings > Variables and Secrets)
+ *   APIFY_TOKEN        Secret. Apify API token, for LinkedIn.
+ *   ANTHROPIC_API_KEY  Secret. Claude API key, for the profile merge, research and checks.
+ *   GOOGLE_CLIENT_ID   Text. Google OAuth Client ID.
+ *   ALLOWED_ORIGINS    Text. Comma-separated sites allowed to call this Worker.
+ *   ADMIN_EMAILS       Text. Comma-separated Google emails that can open the adviser view.
+ *   MATCH_API          Text, optional. URL of the member-match service.
+ *   AI_MODEL_DEFAULT, AI_MODEL_QUICK, AI_MODEL_RESEARCH, APIFY_ACTOR   Text, optional.
+ *
+ * Keys never leave Cloudflare. Prompts are built here, never taken from the page.
  */
 
 const DEFAULT_ORIGINS = 'https://hylaspart.github.io';
 const DEFAULT_ACTOR = 'harvestapi~linkedin-profile-scraper';
 const MONTHS = {jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12,
   'янв':1, 'фев':2, 'мар':3, 'апр':4, 'май':5, 'мая':5, 'июн':6, 'июл':7, 'авг':8, 'сен':9, 'окт':10, 'ноя':11, 'дек':12};
+const LIMITS = {linkedin: 25, profile: 20, match: 40, research: 4, gaps: 10, referee: 20, meta: 80, upload: 60};
+const MAX_FILE = 10 * 1024 * 1024;
+const FILE_TYPES = /^(application\/pdf|image\/(png|jpe?g|webp|gif)|application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document|application\/msword|text\/plain)$/i;
+const CRITERIA = ['mandatory', 'opt1', 'opt2', 'opt3', 'opt4', 'opt5', 'business', 'none'];
 
-const memCache = new Map();          // per-isolate cache: profile slug -> {at, data}
-const tokenCache = new Map();        // per-isolate cache: Google token -> {exp, user}
+const memCache = new Map();
+const tokenCache = new Map();
+let schemaReady = false;
 
 export default {
   async fetch(request, env) {
@@ -34,7 +62,7 @@ export default {
     const cors = {
       'Access-Control-Allow-Origin': okOrigin && origin ? origin : allowed[0] || '',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-File-Name',
       'Access-Control-Max-Age': '86400',
       'Vary': 'Origin'
     };
@@ -44,19 +72,45 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, linkedin: !!env.APIFY_TOKEN, meta: true, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID}, 200, cors);
+        return json({ok: true, version: 2, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+          db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
       }
       if (request.method !== 'POST') return json({error: 'method_not_allowed'}, 405, cors);
+      await ensureSchema(env);
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
 
-      if (env.GOOGLE_CLIENT_ID) {
-        const user = await verifyGoogle(request, env);
-        if (!user) return json({error: 'auth_required'}, 401, cors);
+      // Public routes
+      if (path === '/linkedin' || path === '/profile' || path === '/match') {
+        await limit(env, path.slice(1) + ':ip:' + ip, LIMITS[path.slice(1)]);
+        const body = await request.json().catch(() => ({}));
+        if (path === '/linkedin') return json(await linkedin(body, env), 200, cors);
+        if (path === '/profile') return json(await profile(body, env), 200, cors);
+        return json(await match(body, env), 200, cors);
+      }
+
+      // Signed-in routes
+      if (!env.GOOGLE_CLIENT_ID) throw fail('not_configured', 503, 'GOOGLE_CLIENT_ID is not set');
+      const user = await verifyGoogle(request, env);
+      if (!user) return json({error: 'auth_required'}, 401, cors);
+
+      if (path === '/upload') return json(await upload(request, env, user), 200, cors);
+      if (path === '/file' || path === '/admin/file') {
+        const body = await request.json().catch(() => ({}));
+        return await download(body, env, user, path === '/admin/file', cors);
       }
       const body = await request.json().catch(() => ({}));
-
-      if (path === '/linkedin') return json(await linkedin(body, env), 200, cors);
-      if (path === '/meta') return json(await meta(body), 200, cors);
-      if (path === '/ai') return json(await ai(body, env), 200, cors);
+      switch (path) {
+        case '/case/load': return json({case: caseOut(await getCase(env, user))}, 200, cors);
+        case '/case/save': return json(await saveCase(env, user, body), 200, cors);
+        case '/case/submit': return json(await submitCase(env, user, body), 200, cors);
+        case '/research': await limit(env, 'research:' + user.sub, LIMITS.research); return json(await research(env, user), 200, cors);
+        case '/gaps': await limit(env, 'gaps:' + user.sub, LIMITS.gaps); return json(await gaps(env, user), 200, cors);
+        case '/referee': await limit(env, 'referee:' + user.sub, LIMITS.referee); return json(await referee(env, user, body), 200, cors);
+        case '/meta': await limit(env, 'meta:' + user.sub, LIMITS.meta); return json(await meta(body), 200, cors);
+        case '/admin/cases': admin(env, user); return json(await adminCases(env), 200, cors);
+        case '/admin/case': admin(env, user); return json(await adminCase(env, body), 200, cors);
+        case '/admin/status': admin(env, user); return json(await adminStatus(env, body), 200, cors);
+      }
       return json({error: 'not_found'}, 404, cors);
     } catch (e) {
       const status = e && e.status || 500;
@@ -69,7 +123,349 @@ function json(data, status, headers) {
   return new Response(JSON.stringify(data), {status, headers: {...headers, 'Content-Type': 'application/json; charset=utf-8'}});
 }
 function fail(code, status, message) { const e = new Error(message || code); e.code = code; e.status = status; return e; }
+const today = () => new Date().toISOString().slice(0, 10);
 
+/* ---------- Database ---------- */
+async function ensureSchema(env) {
+  if (schemaReady) return;
+  if (!env.DB) throw fail('not_configured', 503, 'The D1 database binding DB is missing');
+  await env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS cases (id TEXT PRIMARY KEY, number TEXT, user_sub TEXT, email TEXT, name TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, data TEXT)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS cases_user ON cases(user_sub, updated_at)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, case_id TEXT, user_sub TEXT, name TEXT, type TEXT, size INTEGER, created_at INTEGER)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS usage (k TEXT PRIMARY KEY, n INTEGER)')
+  ]);
+  schemaReady = true;
+}
+
+async function limit(env, key, max) {
+  const row = await env.DB.prepare('INSERT INTO usage (k, n) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET n = n + 1 RETURNING n').bind(key + ':' + today()).first();
+  if (row && row.n > max) throw fail('rate_limited', 429, 'Daily limit reached. Please try again tomorrow.');
+}
+
+async function getCase(env, user) {
+  return env.DB.prepare('SELECT * FROM cases WHERE user_sub = ? ORDER BY updated_at DESC LIMIT 1').bind(user.sub).first();
+}
+function caseOut(row) {
+  if (!row) return null;
+  let data = {};
+  try { data = JSON.parse(row.data || '{}'); } catch (e) {}
+  return {id: row.id, number: row.number, status: row.status, name: row.name, email: row.email, createdAt: row.created_at, updatedAt: row.updated_at, data};
+}
+async function writeData(env, id, data) {
+  await env.DB.prepare('UPDATE cases SET data = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(data), Date.now(), id).run();
+}
+
+async function saveCase(env, user, body) {
+  const data = body && typeof body.data === 'object' && body.data ? body.data : {};
+  // Server-written parts are kept from the stored case, not taken from the page
+  const s = JSON.stringify(data);
+  if (s.length > 900000) throw fail('too_large', 413, 'The case is too large to save');
+  const now = Date.now();
+  const name = String(data.profile && data.profile.name || user.name || '').slice(0, 120);
+  let row = body.fresh ? null : await getCase(env, user);
+  if (!row) {
+    const id = crypto.randomUUID();
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS c FROM cases').first();
+    const number = 'GT-' + String(1001 + Number(cnt && cnt.c || 0));
+    await env.DB.prepare('INSERT INTO cases (id, number, user_sub, email, name, status, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, number, user.sub, user.email || '', name, 'draft', now, now, s).run();
+    return {id, number, status: 'draft', updatedAt: now};
+  }
+  let stored = {};
+  try { stored = JSON.parse(row.data || '{}'); } catch (e) {}
+  if (stored.research && !data.research) data.research = stored.research;
+  if (stored.submitted) data.submitted = stored.submitted;
+  await env.DB.prepare('UPDATE cases SET data = ?, name = ?, email = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(data), name, user.email || '', now, row.id).run();
+  return {id: row.id, number: row.number, status: row.status, updatedAt: now};
+}
+
+async function submitCase(env, user, body) {
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Nothing to submit yet');
+  const c = caseOut(row);
+  c.data.submitted = {at: Date.now(), times: String(body.times || '').slice(0, 60), phone: String(body.phone || '').slice(0, 40), note: String(body.note || '').slice(0, 500)};
+  await env.DB.prepare('UPDATE cases SET data = ?, status = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(c.data), 'call_requested', Date.now(), row.id).run();
+  return {ok: true, number: row.number, status: 'call_requested'};
+}
+
+/* ---------- Admin ---------- */
+function admin(env, user) {
+  const list = String(env.ADMIN_EMAILS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+  if (!user.email || !list.includes(String(user.email).toLowerCase())) throw fail('forbidden', 403, 'This account is not an adviser account');
+}
+async function adminCases(env) {
+  const r = await env.DB.prepare('SELECT id, number, name, email, status, created_at, updated_at, data FROM cases ORDER BY updated_at DESC LIMIT 300').all();
+  return {cases: (r.results || []).map(row => {
+    const c = caseOut(row), d = c.data || {};
+    const ev = (d.finds || []).filter(f => f.decision === 'me').length + (d.uploads || []).length;
+    return {id: c.id, number: c.number, name: c.name, email: c.email, status: c.status, createdAt: c.createdAt, updatedAt: c.updatedAt,
+      step: d.step || '', track: d.profile && d.profile.track || '', evidence: ev, referees: (d.referees || []).length};
+  })};
+}
+async function adminCase(env, body) {
+  const row = await env.DB.prepare('SELECT * FROM cases WHERE id = ?').bind(String(body.id || '')).first();
+  if (!row) throw fail('not_found', 404, 'Case not found');
+  const files = await env.DB.prepare('SELECT id, name, type, size, created_at FROM files WHERE case_id = ?').bind(row.id).all();
+  return {case: caseOut(row), files: files.results || []};
+}
+async function adminStatus(env, body) {
+  const ok = ['draft', 'call_requested', 'call_booked', 'with_adviser', 'not_a_fit', 'closed'];
+  if (!ok.includes(body.status)) throw fail('bad_status', 400);
+  await env.DB.prepare('UPDATE cases SET status = ?, updated_at = ? WHERE id = ?').bind(body.status, Date.now(), String(body.id || '')).run();
+  return {ok: true};
+}
+
+/* ---------- Files ---------- */
+async function upload(request, env, user) {
+  await limit(env, 'upload:' + user.sub, LIMITS.upload);
+  if (!env.FILES && !env.FILES_KV) throw fail('not_configured', 503, 'No file storage is bound (FILES or FILES_KV)');
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Save the case before uploading');
+  const type = (request.headers.get('Content-Type') || '').split(';')[0].trim();
+  const size = Number(request.headers.get('Content-Length') || 0);
+  let name = 'file';
+  try { name = decodeURIComponent(request.headers.get('X-File-Name') || 'file'); } catch (e) {}
+  name = name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').slice(0, 160) || 'file';
+  if (!FILE_TYPES.test(type)) throw fail('bad_type', 415, 'Use PDF, an image, Word or plain text');
+  if (!size || size > MAX_FILE) throw fail('too_large', 413, 'Files must be under 10 MB');
+  const id = crypto.randomUUID();
+  const key = row.id + '/' + id;
+  if (env.FILES) await env.FILES.put(key, request.body, {httpMetadata: {contentType: type}});
+  else await env.FILES_KV.put(key, request.body, {metadata: {type, name}});
+  await env.DB.prepare('INSERT INTO files (id, case_id, user_sub, name, type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, row.id, user.sub, name, type, size, Date.now()).run();
+  return {id, name, type, size};
+}
+async function download(body, env, user, asAdmin, cors) {
+  if (asAdmin) admin(env, user);
+  const f = await env.DB.prepare('SELECT * FROM files WHERE id = ?').bind(String(body.id || '')).first();
+  if (!f || (!asAdmin && f.user_sub !== user.sub)) throw fail('not_found', 404, 'File not found');
+  const key = f.case_id + '/' + f.id;
+  let stream = null;
+  if (env.FILES) { const o = await env.FILES.get(key); stream = o && o.body; }
+  else if (env.FILES_KV) stream = await env.FILES_KV.get(key, {type: 'stream'});
+  if (!stream) throw fail('not_found', 404, 'File not found in storage');
+  return new Response(stream, {status: 200, headers: {...cors, 'Content-Type': f.type || 'application/octet-stream',
+    'Content-Disposition': 'inline; filename="' + encodeURIComponent(f.name) + '"', 'Cache-Control': 'private, no-store'}});
+}
+
+/* ---------- Claude ---------- */
+async function callClaude(env, payload) {
+  if (!env.ANTHROPIC_API_KEY) throw fail('not_configured', 503, 'ANTHROPIC_API_KEY is not set');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    if ((r.status === 529 || r.status === 500) && attempt === 0) { await new Promise(res => setTimeout(res, 1500)); continue; }
+    if (r.status === 429) throw fail('ai_busy', 429, 'The AI service is busy. Try again in a minute.');
+    if (!r.ok) throw fail('ai_error', 502, 'Claude API returned ' + r.status + ': ' + (await r.text()).slice(0, 200));
+    return r.json();
+  }
+  throw fail('ai_error', 502, 'Claude API is unavailable');
+}
+function textOf(d) { return (d.content || []).filter(c => c.type === 'text').map(c => c.text).join(''); }
+function parseJson(text) {
+  const a = text.indexOf('{'), b = text.lastIndexOf('}');
+  if (a < 0 || b <= a) throw fail('invalid_json', 502, 'The AI answer could not be read');
+  try { return JSON.parse(text.slice(a, b + 1)); } catch (e) { throw fail('invalid_json', 502, 'The AI answer could not be read'); }
+}
+async function askJson(env, system, prompt, opts = {}) {
+  const model = opts.quick ? (env.AI_MODEL_QUICK || 'claude-haiku-5-5') : (env.AI_MODEL_DEFAULT || 'claude-sonnet-5-5');
+  const d = await callClaude(env, {model, max_tokens: opts.max || 3000, system, messages: [{role: 'user', content: prompt}]});
+  return parseJson(textOf(d));
+}
+function normUrl(u) {
+  try {
+    const x = new URL(String(u).trim());
+    x.hash = '';
+    ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'ref', 'fbclid', 'gclid'].forEach(k => x.searchParams.delete(k));
+    return (x.hostname.replace(/^www\./, '') + x.pathname.replace(/\/+$/, '') + (x.search || '')).toLowerCase();
+  } catch (e) { return ''; }
+}
+async function claudeSearch(env, system, prompt, maxUses) {
+  const model = env.AI_MODEL_RESEARCH || env.AI_MODEL_DEFAULT || 'claude-sonnet-5-5';
+  let messages = [{role: 'user', content: prompt}];
+  const seen = new Set(), queries = [];
+  let text = '';
+  for (let i = 0; i < 6; i++) {
+    const d = await callClaude(env, {model, max_tokens: 12000, system, messages,
+      tools: [{type: 'web_search_20250305', name: 'web_search', max_uses: maxUses, blocked_domains: ['linkedin.com']}]});
+    for (const c of d.content || []) {
+      if (c.type === 'server_tool_use' && c.input && c.input.query) queries.push(String(c.input.query).slice(0, 200));
+      if (c.type === 'web_search_tool_result' && Array.isArray(c.content)) c.content.forEach(r => { if (r && r.url) seen.add(normUrl(r.url)); });
+      if (c.type === 'text' && Array.isArray(c.citations)) c.citations.forEach(ci => { if (ci && ci.url) seen.add(normUrl(ci.url)); });
+    }
+    if (d.stop_reason === 'pause_turn') { messages = [messages[0], {role: 'assistant', content: d.content}]; continue; }
+    text = textOf(d);
+    break;
+  }
+  return {text, seen, queries};
+}
+
+/* ---------- Profile merge ---------- */
+const PROFILE_SYSTEM = `You turn a person's LinkedIn data and CV text into one structured profile for a UK Global Talent (digital technology) pre-check.
+Rules: use only facts present in the inputs; never invent. Dates as YYYY-MM or YYYY. If LinkedIn and the CV disagree, keep the more detailed fact and list the disagreement in "conflicts".
+"productLed" is true when the employer sells its own digital product, platform or hardware as its main revenue; false for consultancies, agencies, outsourcing, banks or non-tech firms; null if unclear.
+"yearsInTech" counts years working in digital technology, including founding, contracting and freelance. "track" is "talent" for 5 or more years, otherwise "promise".
+"nameVariants" lists other spellings: Latin transliterations and the native-script form if the person is likely to have one. Keep it under 6.
+Answer with JSON only.`;
+
+async function profile(body, env) {
+  const li = body && typeof body.linkedin === 'object' && body.linkedin ? body.linkedin : null;
+  const cv = String(body && body.cvText || '').slice(0, 28000);
+  const links = Array.isArray(body && body.links) ? body.links.map(String).filter(u => /^https?:\/\//i.test(u)).slice(0, 6) : [];
+  if (!li && cv.length < 200) throw fail('no_input', 400, 'Add a LinkedIn profile or a CV');
+  const prompt = `Today is ${today()}.
+LINKEDIN (JSON, may be empty):
+${li ? JSON.stringify(trimProfile(li)).slice(0, 14000) : '{}'}
+
+CV TEXT (may be empty):
+${cv || '(none)'}
+
+OTHER LINKS FROM THE USER:
+${links.join('\n') || '(none)'}
+
+Return this JSON:
+{"name":"","nameVariants":[],"headline":"","location":"","summary":"two plain sentences",
+"field":"digital_technology|other","yearsInTech":0,"track":"talent|promise","trackReason":"",
+"roles":[{"title":"","company":"","start":"","end":"","current":false,"productLed":null,"seniority":"founder|executive|lead|individual"}],
+"education":[{"school":"","degree":"","year":""}],
+"handles":{"github":"","website":"","x":"","telegram":"","other":[]},
+"products":[],"highlights":[],"talks":[],"publications":[],"awards":[],"conflicts":[]}`;
+  const out = await askJson(env, PROFILE_SYSTEM, prompt, {max: 3500});
+  out.sources = {linkedin: !!li, cv: cv.length >= 200, links};
+  return out;
+}
+function trimProfile(p) {
+  return {name: p.name, headline: p.headline, location: p.location, about: String(p.about || '').slice(0, 1500), experience: (p.experience || []).slice(0, 15),
+    education: p.education, honors: p.honors, publications: p.publications, certifications: (p.certifications || []).slice(0, 6), patents: p.patents,
+    projects: p.projects, skills: (p.skills || []).slice(0, 15), languages: p.languages, url: p.url};
+}
+
+/* ---------- Member match (Andy's service) ---------- */
+async function match(body, env) {
+  if (!env.MATCH_API) return {available: false};
+  const r = await fetch(env.MATCH_API, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({profile: body && body.profile || {}})});
+  if (!r.ok) return {available: false, error: 'match_failed'};
+  const d = await r.json().catch(() => ({}));
+  const self = String(body && body.profile && body.profile.linkedinUrl || '').toLowerCase();
+  const members = (Array.isArray(d.members) ? d.members : []).filter(m => !self || String(m.url || '').toLowerCase() !== self)
+    .map(m => ({role: String(m.role || m.headline || '').slice(0, 200), employer: String(m.employer || '').slice(0, 120), city: String(m.city || m.location || '').slice(0, 80)}));
+  return {available: true, count: members.length, members: members.slice(0, 8)};
+}
+
+/* ---------- Research ---------- */
+const RESEARCH_SYSTEM = `You are the research step of a UK Global Talent (digital technology) pre-assessment platform.
+You search the public web for ONE specific person, keep only items that are clearly about them, and file each item under the heading it would sit under.
+You do not judge whether anything is strong enough, meets a criterion, or improves their chances. You describe what the item is and where it would be filed.
+Never invent a URL, title or date: every item must come from a page you saw in your search results.
+Namesakes are the main risk. An item is "strong" only if it shares the person's name AND at least one of: an employer, a product, a project, a handle or a role from the profile, in a matching period. "possible" if it shares the name and the field but nothing more specific. Drop anything weaker.
+Headings: mandatory (recognition by others: press, talks, awards, judging, interviews), opt1 (innovation as a founder or senior executive of a product-led company), opt2 (innovation as an employee in a new digital field), opt3 (contribution outside work: open source, mentoring, community, teaching, meetups), opt4 (technical, commercial or entrepreneurial contributions: launches, revenue, growth, architecture), opt5 (research, papers, patents), business (company records, funding, accounts), none (about them but not useful).`;
+
+function researchPrompt(p, links) {
+  return `Today is ${today()}. Research this person.
+PROFILE:
+${JSON.stringify({name: p.name, nameVariants: p.nameVariants, headline: p.headline, location: p.location, roles: (p.roles || []).slice(0, 12),
+  education: p.education, handles: p.handles, products: p.products, talks: p.talks, publications: p.publications, awards: p.awards}).slice(0, 9000)}
+LINKS THE USER GAVE: ${(links || []).join(', ') || 'none'}
+
+Search plan: combine the name (and its variants) with employers, products, handles and city. Look for press and trade media, conference and meetup talks, podcasts and video interviews, GitHub and open source, Product Hunt and app stores, company and funding news, Google Scholar, arXiv and patents, awards and jury lists, mentoring and accelerator pages. Search in English and in the main language of the countries the person worked in. Focus on the last five years but keep older items if they are clearly about them.
+
+Return JSON only:
+{"finds":[{"title":"","url":"","source":"site name","date":"YYYY-MM-DD or YYYY-MM or YYYY or empty","snippet":"one sentence in your own words, under 200 characters",
+"type":"press|talk|podcast|video|code|product|company|funding|research|patent|award|judging|mentoring|community|other",
+"match":"strong|possible","matchReason":"which profile facts it shares","criterion":"mandatory|opt1|opt2|opt3|opt4|opt5|business|none"}],
+"notes":"one or two sentences on what you could and could not find"}
+At most 25 finds, strongest first. No duplicates of the same page.`;
+}
+
+async function research(env, user) {
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Save the case first');
+  const c = caseOut(row);
+  const p = c.data.profile;
+  if (!p || !p.name) throw fail('no_profile', 400, 'The profile is missing');
+  const {text, seen, queries} = await claudeSearch(env, RESEARCH_SYSTEM, researchPrompt(p, c.data.input && c.data.input.links), 10);
+  let out = {};
+  try { out = parseJson(text); } catch (e) { out = {finds: [], notes: 'The research answer could not be read.'}; }
+  const used = new Set();
+  const finds = (Array.isArray(out.finds) ? out.finds : []).map((f, i) => {
+    const url = String(f && f.url || '').trim();
+    const key = normUrl(url);
+    if (!/^https?:\/\//i.test(url) || !key || used.has(key)) return null;
+    const keyNoQuery = key.split('?')[0];
+    const verified = seen.has(key) || [...seen].some(s => s.split('?')[0] === keyNoQuery);
+    if (!verified) return null;
+    used.add(key);
+    return {id: 'w' + Date.now().toString(36) + i, url, title: String(f.title || '').slice(0, 220), source: String(f.source || '').slice(0, 80),
+      date: String(f.date || '').slice(0, 10), snippet: String(f.snippet || '').slice(0, 240), type: String(f.type || 'other').slice(0, 20),
+      match: f.match === 'strong' ? 'strong' : 'possible', matchReason: String(f.matchReason || '').slice(0, 200),
+      criterion: CRITERIA.includes(f.criterion) ? f.criterion : 'none', decision: null, origin: 'web'};
+  }).filter(Boolean).slice(0, 25);
+  const result = {at: Date.now(), queries: queries.slice(0, 30), finds, notes: String(out.notes || '').slice(0, 400)};
+  c.data.research = result;
+  await writeData(env, row.id, c.data);
+  return result;
+}
+
+/* ---------- Gap prompts ---------- */
+const GAPS_SYSTEM = `You help a person prepare evidence for a UK Global Talent (digital technology) endorsement application.
+Given their profile and the evidence already filed, suggest documents they probably have, based only on facts in their profile (roles, companies, products, dates).
+Each suggestion names a concrete document and says which profile fact suggests it. Do not judge strength or chances. Do not write any application text.
+Headings: mandatory, opt1, opt2, opt3, opt4, opt5, business. Prefer headings with fewer than 2 documents. If the person was a founder or senior executive of a technology company in the last 5 years, include one "business" suggestion (sales by country or signed accounts).
+Answer with JSON only.`;
+
+async function gaps(env, user) {
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Save the case first');
+  const c = caseOut(row), d = c.data;
+  if (!d.profile) throw fail('no_profile', 400, 'The profile is missing');
+  const filed = {};
+  (d.finds || []).filter(f => f.decision === 'me').concat(d.uploads || []).forEach(x => { (filed[x.criterion] = filed[x.criterion] || []).push(x.title); });
+  const prompt = `Today is ${today()}.
+PROFILE: ${JSON.stringify({track: d.profile.track, roles: d.profile.roles, products: d.profile.products, highlights: d.profile.highlights, talks: d.profile.talks, publications: d.profile.publications, awards: d.profile.awards}).slice(0, 8000)}
+FILED SO FAR: ${JSON.stringify(filed).slice(0, 4000)}
+Return JSON: {"suggestions":[{"criterion":"","title":"the document, for example: Seed round announcement for Acme (2023)","why":"the profile fact that suggests it","examples":"forms it could take"}]}
+At most 8 suggestions.`;
+  const out = await askJson(env, GAPS_SYSTEM, prompt, {quick: true, max: 2500});
+  const items = (Array.isArray(out.suggestions) ? out.suggestions : []).map((s, i) => ({
+    id: 'g' + Date.now().toString(36) + i, criterion: CRITERIA.includes(s.criterion) ? s.criterion : 'opt4', title: String(s.title || '').slice(0, 200),
+    why: String(s.why || '').slice(0, 240), examples: String(s.examples || '').slice(0, 200), answer: null
+  })).filter(s => s.title).slice(0, 8);
+  return {items};
+}
+
+/* ---------- Referee check ---------- */
+const REFEREE_SYSTEM = `You check whether a proposed referee looks like a good fit for a letter of recommendation in a UK Global Talent (digital technology) application.
+Official requirements: the writer is an established expert in digital technology (the endorsing body judges this) and has known the applicant's work for at least 12 months.
+House rules: three different organisations; senior (founder, C-level, VP, head of a function, partner at a technology investor); from product-led digital technology companies, not consultancies, agencies, outsourcing or non-tech firms; not family and not someone who reports to the applicant.
+Use only the facts given. Verdict "good" when nothing is flagged, "check" when one point needs confirming, "weak" when a house rule or requirement looks unmet. Reasons are short and factual.
+Answer with JSON only.`;
+
+async function referee(env, user, body) {
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Save the case first');
+  const c = caseOut(row);
+  const ref = await linkedin({url: body.url}, env);
+  const applicant = c.data.profile || {};
+  const prompt = `Today is ${today()}.
+REFEREE (LinkedIn): ${JSON.stringify(trimProfile(ref)).slice(0, 9000)}
+APPLICANT: ${JSON.stringify({name: applicant.name, roles: (applicant.roles || []).slice(0, 12)}).slice(0, 4000)}
+WHAT THE APPLICANT SAYS: relation "${String(body.relation || '').slice(0, 40)}", known since "${String(body.since || '').slice(0, 20)}", can speak about "${String(body.topic || '').slice(0, 200)}"
+OTHER REFEREES' CURRENT COMPANIES: ${JSON.stringify((Array.isArray(body.others) ? body.others : []).map(String).slice(0, 6))}
+Return JSON: {"name":"","headline":"","currentRole":"","company":"","seniority":"senior|mid|junior","companyType":"product|service|non_tech|unknown","yearsInTech":0,
+"overlap":"shared employers or projects with dates, or empty","sameOrgAsOther":false,"standing":["public signals of expertise from the profile, if any"],
+"verdict":"good|check|weak","reasons":["short reasons"]}`;
+  const out = await askJson(env, REFEREE_SYSTEM, prompt, {quick: true, max: 1500});
+  out.verdict = ['good', 'check', 'weak'].includes(out.verdict) ? out.verdict : 'check';
+  out.url = ref.url;
+  out.photo = ref.photo || '';
+  out.checkedAt = Date.now();
+  return out;
+}
 /* ---------- Google sign-in check ---------- */
 async function verifyGoogle(request, env) {
   const m = (request.headers.get('Authorization') || '').match(/^Bearer\s+(.+)$/i);
@@ -84,7 +480,7 @@ async function verifyGoogle(request, env) {
   if (!['accounts.google.com', 'https://accounts.google.com'].includes(p.iss)) return null;
   const exp = Number(p.exp) * 1000;
   if (!exp || exp < Date.now()) return null;
-  const user = {sub: p.sub, email: p.email};
+  const user = {sub: p.sub, email: p.email, name: p.name || '', picture: p.picture || ''};
   if (tokenCache.size > 500) tokenCache.clear();
   tokenCache.set(tok, {exp, user});
   return user;
@@ -307,24 +703,4 @@ function decodeEntities(s) {
     if (k[0] === '#') return String.fromCodePoint(k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10));
     return {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", nbsp: ' ', mdash: '-', ndash: '-', laquo: '"', raquo: '"', hellip: '...'}[k] || m;
   });
-}
-
-/* ---------- Optional: Claude for field matching and evidence checks ---------- */
-async function ai(body, env) {
-  if (!env.ANTHROPIC_API_KEY) throw fail('not_configured', 503, 'ANTHROPIC_API_KEY is not set');
-  const prompt = String(body && body.prompt || '').slice(0, 40000);
-  if (prompt.length < 20) throw fail('bad_request', 400);
-  const model = body.tier === 'quick' ? (env.AI_MODEL_QUICK || 'claude-haiku-5-5') : (env.AI_MODEL_DEFAULT || 'claude-sonnet-5-5');
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'},
-    body: JSON.stringify({model, max_tokens: 1800, messages: [{role: 'user', content: prompt}]})
-  });
-  if (r.status === 429) throw fail('rate_limited', 429);
-  if (!r.ok) throw fail('ai_error', 502, 'Claude API returned ' + r.status);
-  const d = await r.json();
-  const text = (d.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
-  const a = text.indexOf('{'), b = text.lastIndexOf('}');
-  if (a < 0 || b <= a) throw fail('invalid_json', 502);
-  return JSON.parse(text.slice(a, b + 1));
 }
