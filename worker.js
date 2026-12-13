@@ -1,5 +1,5 @@
 /**
- * Global Talent Club platform API, version 4 (Cloudflare Worker)
+ * Global Talent Club platform API, version 5 (Cloudflare Worker)
  *
  * Public (no sign-in, limited per IP per day)
  *   GET  /health     which services are switched on
@@ -72,7 +72,7 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, version: 4, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+        return json({ok: true, version: 5, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
           db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
       }
       if (request.method !== 'POST') return json({error: 'method_not_allowed'}, 405, cors);
@@ -274,28 +274,39 @@ function parseJson(text) {
 }
 async function askJson(env, system, prompt, opts = {}) {
   const model = opts.quick ? (env.AI_MODEL_QUICK || 'claude-haiku-5-5') : (env.AI_MODEL_DEFAULT || 'claude-sonnet-5-5');
-  const payload = {model, max_tokens: opts.max || 3000, system, messages: [{role: 'user', content: prompt}]};
-  // With a schema, Claude must answer through a tool call, so the answer arrives as an object, not as text to parse.
-  if (opts.schema) {
-    payload.tools = [{name: 'answer', description: 'Give the answer in this structure.', input_schema: opts.schema}];
-    payload.tool_choice = {type: 'tool', name: 'answer'};
-  }
-  let d;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    d = await callClaude(env, payload);
-    const tool = (d.content || []).find(c => c.type === 'tool_use' && c.input && typeof c.input === 'object');
-    if (tool) return tool.input;
-    try { return parseJson(textOf(d)); } catch (e) {
-      console.log('askJson unreadable', JSON.stringify({model, stop: d.stop_reason, types: (d.content || []).map(c => c.type), text: textOf(d).slice(0, 600)}));
-      if (d.stop_reason === 'max_tokens') payload.max_tokens = Math.min(payload.max_tokens * 2, 8000);
+  const base = {model, max_tokens: opts.max || 3000, system, messages: [{role: 'user', content: prompt}]};
+  // With a schema: first ask for structured JSON output; if the model does not take it, offer an answer tool.
+  const modes = opts.schema ? ['format', 'tool'] : ['text'];
+  let d = null, lastErr = null;
+  for (let m = 0; m < modes.length; m++) {
+    const payload = {...base};
+    if (modes[m] === 'format') payload.output_config = {format: {type: 'json_schema', schema: opts.schema}};
+    if (modes[m] === 'tool') {
+      payload.system = system + '\nGive your answer by calling the "answer" tool.';
+      payload.tools = [{name: 'answer', description: 'Give the answer in this structure.', input_schema: opts.schema}];
+      payload.tool_choice = {type: 'auto'};
     }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { d = await callClaude(env, payload); } catch (e) {
+        lastErr = e;
+        if (/returned 400/.test(e.message || '') && m < modes.length - 1) { console.log('askJson mode refused', modes[m], String(e.message).slice(0, 300)); break; }
+        throw e;
+      }
+      const tool = (d.content || []).find(c => c.type === 'tool_use' && c.input && typeof c.input === 'object');
+      if (tool) return tool.input;
+      try { return parseJson(textOf(d)); } catch (e) {
+        console.log('askJson unreadable', JSON.stringify({model, mode: modes[m], stop: d.stop_reason, types: (d.content || []).map(c => c.type), text: textOf(d).slice(0, 600)}));
+        if (d.stop_reason === 'max_tokens') payload.max_tokens = Math.min(payload.max_tokens * 2, 8000);
+      }
+    }
+    lastErr = null; // refused or unreadable twice: try the next mode
   }
   throw fail('invalid_json', 502, 'The AI answer could not be read (' + (d && d.stop_reason || 'no reason') + '). Try again.');
 }
 const S_STR = {type: 'string'}, S_LIST = {type: 'array', items: {type: 'string'}};
 const GAPS_SCHEMA = {type: 'object', properties: {suggestions: {type: 'array', items: {type: 'object', properties: {
   criterion: {type: 'string', enum: ['mandatory', 'opt1', 'opt2', 'opt3', 'opt4', 'opt5', 'business']}, title: S_STR, why: S_STR, examples: S_STR},
-  required: ['criterion', 'title', 'why']}}}, required: ['suggestions']};
+  required: ['criterion', 'title', 'why'], additionalProperties: false}}}, required: ['suggestions'], additionalProperties: false};
 const BLOCKERS = ['reports_to_applicant', 'family', 'same_org_as_other', 'consultancy_now', 'known_under_12_months'];
 const REFEREE_SCHEMA = {type: 'object', properties: {
   name: S_STR, headline: S_STR, currentRole: S_STR, company: S_STR,
@@ -303,9 +314,9 @@ const REFEREE_SCHEMA = {type: 'object', properties: {
   companyType: {type: 'string', enum: ['product', 'service', 'non_tech', 'unknown']},
   overlap: {type: 'string', description: 'Shared employers or projects with the applicant, with dates, or empty'},
   standing: {type: 'array', items: S_STR, description: 'Public signals of expertise shown in the profile: publications, talks, open source, awards, senior titles'},
-  blockers: {type: 'array', items: {type: 'object', properties: {code: {type: 'string', enum: BLOCKERS}, detail: S_STR}, required: ['code', 'detail']}},
+  blockers: {type: 'array', items: {type: 'object', properties: {code: {type: 'string', enum: BLOCKERS}, detail: S_STR}, required: ['code', 'detail'], additionalProperties: false}},
   needsChecking: {type: 'array', items: S_STR}, looksFine: {type: 'array', items: S_STR}},
-  required: ['name', 'currentRole', 'company', 'peakRole', 'companyType', 'blockers', 'needsChecking', 'looksFine']};
+  required: ['name', 'currentRole', 'company', 'peakRole', 'companyType', 'blockers', 'needsChecking', 'looksFine'], additionalProperties: false};
 function normUrl(u) {
   try {
     const x = new URL(String(u).trim());
