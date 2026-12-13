@@ -1,5 +1,5 @@
 /**
- * Global Talent Club platform API, version 2 (Cloudflare Worker)
+ * Global Talent Club platform API, version 4 (Cloudflare Worker)
  *
  * Public (no sign-in, limited per IP per day)
  *   GET  /health     which services are switched on
@@ -72,7 +72,7 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, version: 2, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+        return json({ok: true, version: 4, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
           db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
       }
       if (request.method !== 'POST') return json({error: 'method_not_allowed'}, 405, cors);
@@ -274,9 +274,38 @@ function parseJson(text) {
 }
 async function askJson(env, system, prompt, opts = {}) {
   const model = opts.quick ? (env.AI_MODEL_QUICK || 'claude-haiku-5-5') : (env.AI_MODEL_DEFAULT || 'claude-sonnet-5-5');
-  const d = await callClaude(env, {model, max_tokens: opts.max || 3000, system, messages: [{role: 'user', content: prompt}]});
-  return parseJson(textOf(d));
+  const payload = {model, max_tokens: opts.max || 3000, system, messages: [{role: 'user', content: prompt}]};
+  // With a schema, Claude must answer through a tool call, so the answer arrives as an object, not as text to parse.
+  if (opts.schema) {
+    payload.tools = [{name: 'answer', description: 'Give the answer in this structure.', input_schema: opts.schema}];
+    payload.tool_choice = {type: 'tool', name: 'answer'};
+  }
+  let d;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    d = await callClaude(env, payload);
+    const tool = (d.content || []).find(c => c.type === 'tool_use' && c.input && typeof c.input === 'object');
+    if (tool) return tool.input;
+    try { return parseJson(textOf(d)); } catch (e) {
+      console.log('askJson unreadable', JSON.stringify({model, stop: d.stop_reason, types: (d.content || []).map(c => c.type), text: textOf(d).slice(0, 600)}));
+      if (d.stop_reason === 'max_tokens') payload.max_tokens = Math.min(payload.max_tokens * 2, 8000);
+    }
+  }
+  throw fail('invalid_json', 502, 'The AI answer could not be read (' + (d && d.stop_reason || 'no reason') + '). Try again.');
 }
+const S_STR = {type: 'string'}, S_LIST = {type: 'array', items: {type: 'string'}};
+const GAPS_SCHEMA = {type: 'object', properties: {suggestions: {type: 'array', items: {type: 'object', properties: {
+  criterion: {type: 'string', enum: ['mandatory', 'opt1', 'opt2', 'opt3', 'opt4', 'opt5', 'business']}, title: S_STR, why: S_STR, examples: S_STR},
+  required: ['criterion', 'title', 'why']}}}, required: ['suggestions']};
+const BLOCKERS = ['reports_to_applicant', 'family', 'same_org_as_other', 'consultancy_now', 'known_under_12_months'];
+const REFEREE_SCHEMA = {type: 'object', properties: {
+  name: S_STR, headline: S_STR, currentRole: S_STR, company: S_STR,
+  peakRole: {type: 'string', description: 'Most senior role in the last 10 years, with company and years'},
+  companyType: {type: 'string', enum: ['product', 'service', 'non_tech', 'unknown']},
+  overlap: {type: 'string', description: 'Shared employers or projects with the applicant, with dates, or empty'},
+  standing: {type: 'array', items: S_STR, description: 'Public signals of expertise shown in the profile: publications, talks, open source, awards, senior titles'},
+  blockers: {type: 'array', items: {type: 'object', properties: {code: {type: 'string', enum: BLOCKERS}, detail: S_STR}, required: ['code', 'detail']}},
+  needsChecking: {type: 'array', items: S_STR}, looksFine: {type: 'array', items: S_STR}},
+  required: ['name', 'currentRole', 'company', 'peakRole', 'companyType', 'blockers', 'needsChecking', 'looksFine']};
 function normUrl(u) {
   try {
     const x = new URL(String(u).trim());
@@ -430,7 +459,7 @@ PROFILE: ${JSON.stringify({track: d.profile.track, roles: d.profile.roles, produ
 FILED SO FAR: ${JSON.stringify(filed).slice(0, 4000)}
 Return JSON: {"suggestions":[{"criterion":"","title":"the document, for example: Seed round announcement for Acme (2023)","why":"the profile fact that suggests it","examples":"forms it could take"}]}
 At most 8 suggestions.`;
-  const out = await askJson(env, GAPS_SYSTEM, prompt, {quick: true, max: 2500});
+  const out = await askJson(env, GAPS_SYSTEM, prompt, {quick: true, max: 3000, schema: GAPS_SCHEMA});
   const items = (Array.isArray(out.suggestions) ? out.suggestions : []).map((s, i) => ({
     id: 'g' + Date.now().toString(36) + i, criterion: CRITERIA.includes(s.criterion) ? s.criterion : 'opt4', title: String(s.title || '').slice(0, 200),
     why: String(s.why || '').slice(0, 240), examples: String(s.examples || '').slice(0, 200), answer: null
@@ -439,11 +468,41 @@ At most 8 suggestions.`;
 }
 
 /* ---------- Referee check ---------- */
-const REFEREE_SYSTEM = `You check whether a proposed referee looks like a good fit for a letter of recommendation in a UK Global Talent (digital technology) application.
-Official requirements: the writer is an established expert in digital technology (the endorsing body judges this) and has known the applicant's work for at least 12 months.
-House rules: three different organisations; senior (founder, C-level, VP, head of a function, partner at a technology investor); from product-led digital technology companies, not consultancies, agencies, outsourcing or non-tech firms; not family and not someone who reports to the applicant.
-Use only the facts given. Verdict "good" when nothing is flagged, "check" when one point needs confirming, "weak" when a house rule or requirement looks unmet. Reasons are short and factual.
-Answer with JSON only.`;
+const REFEREE_SYSTEM = `You screen a proposed referee for a letter of recommendation in a UK Global Talent (digital technology) application. This is a screen against the club's house rules, not a legal assessment, and you never say whether the application will succeed.
+Official requirements (gov.uk): the writer is an established expert in digital technology, which the endorsing body judges, and has known the applicant's work for at least 12 months. Nothing else is official. Do not invent rules such as independence from the applicant.
+House rules: senior (founder, C-level, VP, head of a function, partner at a technology investor) in the current role OR a role in the last 10 years; works at a product-led digital technology company; the three referees come from three different organisations; not family; not someone who reports to or works under the applicant.
+
+How to judge:
+- Use only the facts given. Never guess facts that are not there.
+- LinkedIn rarely shows how two people know each other (investors, advisers, collaborators, clients). A link that is not visible goes under needsChecking, never under blockers.
+- Seniority counts past roles too. Someone who was a CPO or Head of Product three years ago meets the seniority rule.
+- A researcher's or engineer's standing often rests on publications, open source or talks rather than titles. If the profile shows such signals, put them under looksFine. If it shows none, put "confirm their standing (publications, talks, senior roles)" under needsChecking.
+- A blank "can speak about" field is not a problem. Ignore it.
+- If no other referees' companies are given, say nothing about the three-organisation rule.
+
+blockers: only those the facts clearly show, each with a one-sentence detail:
+- reports_to_applicant: works at a company the applicant founded or leads, in a role below the applicant, now or during the time they know each other.
+- family: clearly a relative.
+- same_org_as_other: current company is the same as another referee's current company.
+- consultancy_now: current employer is a consultancy, agency, outsourcing firm or non-tech business. Past freelance or consulting work does not count.
+- known_under_12_months: the facts clearly show they cannot have known the applicant's work for 12 months.
+needsChecking: up to 4 short points, each saying what the applicant should confirm, for example how they know each other, a stated relation that does not match the profile, or standing that is not visible.
+looksFine: up to 4 short points that are in order.
+Plain, short sentences.`;
+
+function monthsSince(ym) {
+  const m = String(ym || '').match(/^(\d{4})-(\d{1,2})/);
+  if (!m) return null;
+  const now = new Date();
+  return (now.getUTCFullYear() - Number(m[1])) * 12 + (now.getUTCMonth() + 1 - Number(m[2]));
+}
+const BLOCKER_TEXT = {
+  reports_to_applicant: 'Appears to work under the applicant',
+  family: 'Appears to be family',
+  same_org_as_other: 'Same organisation as another referee',
+  consultancy_now: 'Currently at a consultancy, agency or non-tech firm',
+  known_under_12_months: 'Known for less than 12 months'
+};
 
 async function referee(env, user, body) {
   const row = await getCase(env, user);
@@ -451,20 +510,38 @@ async function referee(env, user, body) {
   const c = caseOut(row);
   const ref = await linkedin({url: body.url}, env);
   const applicant = c.data.profile || {};
+  const others = (Array.isArray(body.others) ? body.others : []).map(x => String(x).slice(0, 120)).filter(Boolean).slice(0, 6);
   const prompt = `Today is ${today()}.
 REFEREE (LinkedIn): ${JSON.stringify(trimProfile(ref)).slice(0, 9000)}
 APPLICANT: ${JSON.stringify({name: applicant.name, roles: (applicant.roles || []).slice(0, 12)}).slice(0, 4000)}
-WHAT THE APPLICANT SAYS: relation "${String(body.relation || '').slice(0, 40)}", known since "${String(body.since || '').slice(0, 20)}", can speak about "${String(body.topic || '').slice(0, 200)}"
-OTHER REFEREES' CURRENT COMPANIES: ${JSON.stringify((Array.isArray(body.others) ? body.others : []).map(String).slice(0, 6))}
-Return JSON: {"name":"","headline":"","currentRole":"","company":"","seniority":"senior|mid|junior","companyType":"product|service|non_tech|unknown","yearsInTech":0,
-"overlap":"shared employers or projects with dates, or empty","sameOrgAsOther":false,"standing":["public signals of expertise from the profile, if any"],
-"verdict":"good|check|weak","reasons":["short reasons"]}`;
-  const out = await askJson(env, REFEREE_SYSTEM, prompt, {quick: true, max: 1500});
-  out.verdict = ['good', 'check', 'weak'].includes(out.verdict) ? out.verdict : 'check';
-  out.url = ref.url;
-  out.photo = ref.photo || '';
-  out.checkedAt = Date.now();
-  return out;
+WHAT THE APPLICANT SAYS: relation "${String(body.relation || 'not given').slice(0, 40)}", known since "${String(body.since || 'not given').slice(0, 20)}", can speak about "${String(body.topic || '').slice(0, 200)}"
+OTHER REFEREES' CURRENT COMPANIES: ${others.length ? JSON.stringify(others) : 'none given yet'}`;
+  const out = await askJson(env, REFEREE_SYSTEM, prompt, {max: 3000, schema: REFEREE_SCHEMA});
+  const clip = (a, n) => (Array.isArray(a) ? a : []).map(x => String(x).slice(0, 300)).filter(Boolean).slice(0, n);
+  let blockers = (Array.isArray(out.blockers) ? out.blockers : []).filter(b => b && BLOCKERS.includes(b.code))
+    .map(b => ({code: b.code, detail: String(b.detail || BLOCKER_TEXT[b.code]).slice(0, 300)}));
+  // Checks the server can do itself, so they never depend on the model.
+  const months = monthsSince(body.since);
+  if (months !== null && months < 12 && !blockers.some(b => b.code === 'known_under_12_months'))
+    blockers.push({code: 'known_under_12_months', detail: `Known since ${body.since}, which is ${Math.max(months, 0)} months ago. The letter writer must have known the work for at least 12 months.`});
+  const co = String(out.company || '').trim().toLowerCase();
+  if (co && others.some(o => o.trim().toLowerCase() === co) && !blockers.some(b => b.code === 'same_org_as_other'))
+    blockers.push({code: 'same_org_as_other', detail: `${out.company} is also another referee's company. The three letters should come from three organisations.`});
+  if (!others.length) blockers = blockers.filter(b => b.code !== 'same_org_as_other');
+  const needsChecking = clip(out.needsChecking, 4), looksFine = clip(out.looksFine, 4);
+  const res = {
+    name: String(out.name || ref.name || '').slice(0, 120), headline: String(out.headline || ref.headline || '').slice(0, 200),
+    currentRole: String(out.currentRole || '').slice(0, 120), company: String(out.company || '').slice(0, 120),
+    peakRole: String(out.peakRole || '').slice(0, 160), companyType: out.companyType || 'unknown',
+    overlap: String(out.overlap || '').slice(0, 300), standing: clip(out.standing, 5),
+    blockers, needsChecking, looksFine,
+    verdict: blockers.length ? 'weak' : needsChecking.length ? 'check' : 'good'
+  };
+  res.reasons = blockers.map(b => b.detail).concat(needsChecking); // older pages read this
+  res.url = ref.url;
+  res.photo = ref.photo || '';
+  res.checkedAt = Date.now();
+  return res;
 }
 /* ---------- Google sign-in check ---------- */
 async function verifyGoogle(request, env) {

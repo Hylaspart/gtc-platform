@@ -125,7 +125,9 @@ h3{font-size:16px;font-weight:600;line-height:1.3}
 .verdict.good{background:var(--good-tint)}
 .verdict.check{background:var(--warn-tint)}
 .verdict.weak{background:var(--bad-tint)}
-.verdict ul{margin:6px 0 0;padding-left:18px}
+.verdict ul{margin:4px 0 0;padding-left:18px}
+.vgroup{margin-top:10px}
+.vlab{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
 .tbl{width:100%;border-collapse:collapse;font-size:14px}
 .tbl th,.tbl td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 .tbl th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
@@ -560,6 +562,15 @@ function vGaps() {
 }
 
 /* ---- 8. Referees ---- */
+function refVerdict(c) {
+  const label = c.verdict === 'good' ? 'Good fit' : c.verdict === 'check' ? 'Check' : 'Weak fit';
+  const who = [c.name, [c.currentRole, c.company].filter(Boolean).join(', ')].filter(Boolean).map(esc).join(' · ');
+  const list = (title, arr) => arr && arr.length ? `<div class="vgroup">${title ? `<div class="vlab">${title}</div>` : ''}<ul>${arr.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : '';
+  const grouped = Array.isArray(c.blockers) || Array.isArray(c.needsChecking);
+  const peak = c.peakRole && !String(c.peakRole).toLowerCase().startsWith(String(c.currentRole || '~').toLowerCase()) ? `<div class="small muted" style="margin-top:2px">Most senior role: ${esc(c.peakRole)}</div>` : '';
+  return `<div class="verdict ${esc(c.verdict)}"><b>${label}</b>${who ? ' · ' + who : ''}${peak}
+    ${grouped ? list('Rule not met', (c.blockers || []).map(b => b.detail)) + list('Needs checking', c.needsChecking) + list('Looks fine', c.looksFine) : list('', c.reasons)}</div>`;
+}
 const RELS = ['Manager', 'Co-founder', 'Investor', 'Client', 'Collaborator', 'Board member', 'Other'];
 function vReferees() {
   const ref = (r, n) => {
@@ -573,8 +584,7 @@ function vReferees() {
         <div class="field full"><label>What they could speak about</label><input class="inp" data-act="ref" data-k="topic" data-id="${esc(r.id)}" value="${esc(r.topic)}" placeholder="e.g. the payments platform we built at Acme"></div>
       </div>
       ${r.err ? `<p class="err">${esc(r.err)}</p>` : ''}
-      ${c ? `<div class="verdict ${esc(c.verdict)}"><b>${c.verdict === 'good' ? 'Good fit' : c.verdict === 'check' ? 'Check' : 'Weak fit'}</b>${c.name ? ` · ${esc(c.name)}` : ''}${c.currentRole || c.company ? ` · ${esc([c.currentRole, c.company].filter(Boolean).join(', '))}` : ''}
-        ${(c.reasons || []).length ? `<ul>${c.reasons.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>` : ''}
+      ${c ? refVerdict(c) : ''}
     </div>`;
   };
   return `<div class="narrow">${stepper('referees')}
