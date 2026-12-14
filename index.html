@@ -816,11 +816,10 @@ async function review() {
 async function startResearch() {
   if (!USER) return askSignIn(startResearch);
   if (!S.consent) { T.err = 'Please tick the box to agree to the search.'; return render(); }
-  T.err = ''; T.researchStage = 0; S.step = 'research'; render();
+  T.err = ''; T.researchStage = 0; barStart('research', EST.research); S.step = 'research'; render();
   try {
     await pushCase();
     if (!S.caseId) throw Object.assign(new Error('save'), {code: 'save_failed', detail: 'Your case could not be saved. Please try again.'});
-    barStart('research', EST.research);
     const timer = setInterval(() => { if (T.researchStage < R_STAGES.length - 1) { T.researchStage++; render(); } }, Math.max(EST.research / R_STAGES.length, 8000));
     let r;
     try { r = await api('/research', {}, true); } finally { clearInterval(timer); }
