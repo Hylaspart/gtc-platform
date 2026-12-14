@@ -107,6 +107,15 @@ h3{font-size:16px;font-weight:600;line-height:1.3}
 .item .grow a,.item .grow b{color:var(--ink);word-break:break-word}
 .sel{border:1px solid var(--line);border-radius:9px;padding:6px 8px;font-size:13px;background:#fff;max-width:220px}
 .empty{font-size:14px;color:var(--muted);padding-top:8px}
+.grip{flex:none;width:30px;height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--muted);font-size:16px;line-height:1;cursor:grab;touch-action:none;display:grid;place-items:center}
+.grip:hover{color:var(--ink);border-color:#c9ccd6}.grip:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.sec[data-sec] .item{cursor:grab;user-select:none;-webkit-user-select:none}
+.sec[data-sec] .item a,.sec[data-sec] .item button.lnk{cursor:pointer}
+.item.dragging{opacity:.35}
+.sec.drop{outline:2px dashed var(--blue);outline-offset:-2px;background:var(--blue-tint)}
+body.is-dragging,body.is-dragging *{cursor:grabbing !important}
+.drag-ghost{position:fixed;left:0;top:0;z-index:200;pointer-events:none;background:#fff;border:1px solid var(--line);border-radius:12px;padding:10px 14px;box-shadow:0 12px 30px rgba(22,24,31,.18);opacity:.96}
+.sec.none-sec{background:transparent;border-style:dashed}
 .note{border-left:3px solid var(--blue);padding:10px 14px;background:var(--blue-tint);border-radius:0 10px 10px 0;font-size:14px}
 .note.warn{border-color:var(--warn);background:var(--warn-tint)}
 .progress{list-style:none;margin:20px 0 0;padding:0}
@@ -409,6 +418,77 @@ function setCriterion(id, k) {
   const u = S.uploads.find(x => x.id === id); if (u) u.criterion = k;
   save(); render();
 }
+/* ---- Moving evidence between sections: drag with a mouse or finger, or arrow keys on the handle ---- */
+let DRAG = null;
+function mapSections() { return [...document.querySelectorAll('.sec[data-sec]')]; }
+function moveTo(id, k) {
+  const f = S.finds.find(x => x.id === id) || S.uploads.find(x => x.id === id);
+  if (!f || f.criterion === k) return false;
+  setCriterion(id, k);
+  toast('Moved to ' + (k === 'none' ? 'Not filed' : sectionName(SEC[k])));
+  return true;
+}
+document.addEventListener('pointerdown', e => {
+  if (S.step !== 'map' || e.button > 0) return;
+  const grip = e.target.closest('[data-drag]');
+  const row = e.target.closest('.sec[data-sec] .item');
+  if (!row) return;
+  // A finger drags only from the handle, so the page still scrolls normally; a mouse can drag the whole row.
+  if (!grip && (e.pointerType !== 'mouse' || e.target.closest('a,button,select,input'))) return;
+  const r = row.getBoundingClientRect();
+  DRAG = {id: row.dataset.item, row, from: row.closest('.sec').dataset.sec, dx: e.clientX - r.left, dy: e.clientY - r.top, w: r.width,
+    x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, started: false, over: null, ghost: null};
+  if (grip) e.preventDefault();
+});
+function dragOver() {
+  const d = DRAG; if (!d) return;
+  const el = document.elementFromPoint(d.x, d.y);
+  const sec = el && el.closest('.sec[data-sec]');
+  if (sec !== d.over) { if (d.over) d.over.classList.remove('drop'); d.over = sec; if (sec && sec.dataset.sec !== d.from) sec.classList.add('drop'); }
+}
+function dragScroll() {
+  const d = DRAG; if (!d || !d.started) return;
+  const top = 90, bottom = window.innerHeight - 110; // leave room for the sticky header and the Continue bar
+  const v = d.y < top ? -Math.min(24, (top - d.y) / 3 + 4) : d.y > bottom ? Math.min(24, (d.y - bottom) / 3 + 4) : 0;
+  if (v) { window.scrollBy(0, v); dragOver(); }
+  requestAnimationFrame(dragScroll);
+}
+document.addEventListener('pointermove', e => {
+  const d = DRAG; if (!d) return;
+  d.x = e.clientX; d.y = e.clientY;
+  if (!d.started) {
+    if (Math.hypot(d.x - d.x0, d.y - d.y0) < 6) return;
+    d.started = true;
+    const g = d.row.cloneNode(true); g.classList.add('drag-ghost'); g.style.width = d.w + 'px'; g.removeAttribute('data-item');
+    document.body.appendChild(g); d.ghost = g;
+    d.row.classList.add('dragging'); document.body.classList.add('is-dragging');
+    requestAnimationFrame(dragScroll);
+  }
+  e.preventDefault();
+  d.ghost.style.transform = `translate(${d.x - d.dx}px, ${d.y - d.dy}px)`;
+  dragOver();
+}, {passive: false});
+function dragEnd(drop) {
+  const d = DRAG; if (!d) return; DRAG = null;
+  if (d.ghost) d.ghost.remove();
+  d.row.classList.remove('dragging'); document.body.classList.remove('is-dragging');
+  mapSections().forEach(x => x.classList.remove('drop'));
+  if (drop && d.started && d.over && d.over.dataset.sec !== d.from) moveTo(d.id, d.over.dataset.sec);
+}
+document.addEventListener('pointerup', () => dragEnd(true));
+document.addEventListener('pointercancel', () => dragEnd(false));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && DRAG) return dragEnd(false);
+  const grip = e.target.closest && e.target.closest('[data-drag]');
+  if (!grip || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+  e.preventDefault();
+  const keys = mapSections().map(x => x.dataset.sec), cur = grip.closest('.sec').dataset.sec;
+  const next = keys[keys.indexOf(cur) + (e.key === 'ArrowUp' ? -1 : 1)];
+  if (!next) return;
+  const id = grip.dataset.drag;
+  if (moveTo(id, next)) { const g = document.querySelector(`[data-drag="${CSS.escape(id)}"]`); if (g) { g.focus(); g.scrollIntoView({block: 'nearest'}); } }
+});
+
 function critSelect(id, cur) {
   return `<select class="sel" data-act="crit" data-id="${esc(id)}" aria-label="File under">${SECTIONS.map(s => `<option value="${s.k}"${s.k === cur ? ' selected' : ''}>${esc(sectionName(s))}</option>`).join('')}<option value="none"${cur === 'none' ? ' selected' : ''}>Not filed</option></select>`;
 }
@@ -611,24 +691,25 @@ function vConfirm() {
 function itemRow(e) {
   const title = e.kind === 'upload' ? `<b>${esc(e.title || e.name)}</b>` : `<a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.title || e.url)}</a>`;
   const meta = e.kind === 'upload' ? `Uploaded file · ${esc(e.name || '')}` : `${esc(e.source || host(e.url))}${e.date ? ' · ' + esc(fmtDate(e.date)) : ''}`;
-  return `<div class="item"><span class="grow">${title}<div class="small muted">${meta}${e.date && isOld(e.date) ? ' · <span class="chip warn">older than 5 years</span>' : ''}</div></span>
-    ${critSelect(e.id, e.criterion)}${e.kind === 'upload' ? `<button class="lnk" data-act="openfile" data-id="${esc(e.fileId)}">Open</button><button class="lnk" data-act="delupload" data-id="${esc(e.id)}">Remove</button>` : ''}</div>`;
+  return `<div class="item" data-item="${esc(e.id)}"><button class="grip" data-drag="${esc(e.id)}" aria-label="Move ${esc(e.title || e.name || 'this item')}: drag it to another section, or use the up and down arrow keys" title="Drag to another section">⠿</button>
+    <span class="grow">${title}<div class="small muted">${meta}${e.date && isOld(e.date) ? ' · <span class="chip warn">older than 5 years</span>' : ''}</div></span>
+    ${e.kind === 'upload' ? `<button class="lnk" data-act="openfile" data-id="${esc(e.fileId)}">Open</button><button class="lnk" data-act="delupload" data-id="${esc(e.id)}">Remove</button>` : ''}</div>`;
 }
 function vMap() {
   const st = mapStats(), b = st.b;
   const sec = s => {
     const n = b[s.k].length, need = s.k === 'business' ? 1 : 2;
     if (s.k === 'business' && !st.founder && !n) return '';
-    return `<div class="sec"><div class="hd"><div><span class="chip">${esc(s.tag)}</span><h3 style="margin-top:8px">${esc(sectionName(s))}</h3><p class="small muted" style="margin:4px 0 0">${esc(s.desc)}</p></div>
+    return `<div class="sec" data-sec="${s.k}"><div class="hd"><div><span class="chip">${esc(s.tag)}</span><h3 style="margin-top:8px">${esc(sectionName(s))}</h3><p class="small muted" style="margin:4px 0 0">${esc(s.desc)}</p></div>
       <span class="count ${n >= need ? 'full' : n ? 'part' : ''}">${s.k === 'business' ? (n ? 'in place' : 'needed') : `${Math.min(n, 2)} of 2`}</span></div>
       ${n ? b[s.k].map(itemRow).join('') : `<div class="empty">Nothing here yet.</div>`}</div>`;
   };
   return `<div>${stepper('map')}
     <div class="narrow" style="max-width:none"><p class="kicker">Evidence map</p><h1>Your evidence, filed under the criteria</h1>
-    <p class="lead">An organised picture of what you have, not an assessment. Move anything that sits in the wrong place.</p>
+    <p class="lead">An organised picture of what you have, not an assessment. To move something, drag it by <span class="grip" style="display:inline-grid;width:24px;height:24px;font-size:13px;vertical-align:-5px;cursor:default">⠿</span> into another section.</p>
     <div class="note" style="margin-top:16px">The rules ask for 2 documents in the mandatory section and 2 in each of at least two optional sections, up to 10 in total. One document can sit in only one section. <b>${st.counted} of 10</b> in place${st.counted > 10 ? ' · <b>over the limit of 10</b>, the adviser will help you choose' : ''}.</div></div>
     <div style="margin-top:18px">${SECTIONS.map(sec).join('')}
-    ${b.none.length ? `<div class="sec"><h3>Not filed</h3>${b.none.map(itemRow).join('')}</div>` : ''}</div>
+    <div class="sec none-sec" data-sec="none"><h3>Not filed</h3><p class="small muted" style="margin:4px 0 0">Drag here anything you don't want used. It stays in your case but isn't counted.</p>${b.none.map(itemRow).join('')}</div></div>
     <div class="cta"><button class="btn" data-act="to-gaps">Continue: fill the gaps</button><button class="lnk" data-act="back-confirm">Back to the finds</button></div></div>`;
 }
 
