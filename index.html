@@ -117,6 +117,12 @@ h3{font-size:16px;font-weight:600;line-height:1.3}
 .progress li.ok{color:var(--ink)}
 .progress li.ok .dot{border-color:var(--good);background:var(--good);color:#fff}
 @keyframes spin{to{transform:rotate(360deg)}}
+.pbar{margin-top:22px;max-width:560px}
+.pbar-track{height:8px;border-radius:99px;background:var(--line);overflow:hidden}
+.pbar-fill{height:100%;width:0;background:var(--blue);border-radius:99px;transition:width .3s linear}
+.pbar-txt{margin-top:8px;font-size:14px;color:var(--muted)}
+.pbar.sm{margin-top:12px;max-width:none}.pbar.sm .pbar-track{height:6px}.pbar.sm .pbar-txt{font-size:13px;margin-top:6px}
+.note ul{margin:6px 0 0;padding-left:18px}
 .ref{border:1px solid var(--line);border-radius:var(--r);background:#fff;padding:16px}
 .ref+.ref{margin-top:12px}
 .ref .g{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
@@ -188,7 +194,58 @@ const blank = () => ({v: 2, step: 'start', input: {linkedin: '', cvName: '', cvT
 function newRef() { return {id: uid('r'), url: '', relation: '', since: '', topic: '', check: null}; }
 let S = load() || blank();
 let USER = loadUser();
-const T = {busy: false, err: '', readStage: null, researchStage: 0};
+const T = {busy: false, err: '', readStage: null, researchStage: 0, bars: {}};
+
+/* ---- Progress bars with a time estimate ----
+   EST holds how long each step usually takes (ms). The Worker keeps a running average of real runs
+   at /timings; the page loads it at start and falls back to these numbers. */
+const EST = {linkedin: 15000, profile: 45000, match: 1500, research: 120000, gaps: 15000, referee: 12000};
+async function loadTimings() {
+  try {
+    const r = await fetch(CONFIG.apiBase + '/timings').then(x => x.json());
+    for (const k in EST) if (Number(r[k]) > 0) EST[k] = Math.min(Math.max(Number(r[k]), 2000), 600000);
+  } catch (e) { /* keep the defaults */ }
+}
+function barStart(key, est) { T.bars[key] = {base: 0, start: Date.now(), est: Math.max(est, 1000)}; }
+// Move to the next part of a multi-part wait: keep what is filled (or at least minBase) and time the rest.
+function barNext(key, est, minBase = 0) {
+  const b = T.bars[key]; if (!b) return barStart(key, est);
+  b.base = Math.max(barFrac(b), minBase); b.start = Date.now(); b.est = Math.max(est, 1000);
+}
+function barDone(key) { const b = T.bars[key]; if (b) b.done = true; }
+function barFrac(b) {
+  if (b.done) return 1;
+  const x = (Date.now() - b.start) / b.est;
+  const g = x < 1 ? 0.92 * x : 0.92 + 0.07 * (1 - Math.exp(-(x - 1) * 2)); // slows down near the end instead of stopping
+  return Math.min(b.base + (1 - b.base) * g, 0.99);
+}
+function barText(b) {
+  if (b.done) return 'Done';
+  const rem = (b.est - (Date.now() - b.start)) / 1000;
+  if (rem <= 0) return 'Taking a little longer than usual. Almost there.';
+  if (rem < 5) return 'A few seconds left';
+  const s = rem > 20 ? Math.ceil(rem / 5) * 5 : Math.ceil(rem);
+  if (s < 60) return 'About ' + s + ' seconds left';
+  const m = Math.floor(s / 60), r = s % 60;
+  return 'About ' + m + ' min' + (r ? ' ' + r + ' s' : '') + ' left';
+}
+function barHtml(key, label, small) {
+  const b = T.bars[key]; if (!b) return '';
+  const f = barFrac(b);
+  return `<div class="pbar${small ? ' sm' : ''}" data-bar="${esc(key)}" role="progressbar" aria-label="${esc(label || 'Progress')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(f * 100)}">
+    <div class="pbar-track"><div class="pbar-fill" style="width:${(f * 100).toFixed(1)}%"></div></div><div class="pbar-txt">${esc(barText(b))}</div></div>`;
+}
+// Update the bars in place four times a second, without re-drawing the page.
+setInterval(() => {
+  document.querySelectorAll('.pbar[data-bar]').forEach(el => {
+    const b = T.bars[el.dataset.bar]; if (!b) return;
+    const f = barFrac(b);
+    el.querySelector('.pbar-fill').style.width = (f * 100).toFixed(1) + '%';
+    el.setAttribute('aria-valuenow', Math.round(f * 100));
+    const tx = el.querySelector('.pbar-txt'), t = barText(b);
+    if (tx.textContent !== t) tx.textContent = t;
+  });
+}, 250);
 
 function uid(p) { return (p || 'x') + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 function load() { try { const s = JSON.parse(localStorage.getItem('gtc2') || 'null'); return s && s.v === 2 ? s : null; } catch (e) { return null; } }
@@ -404,16 +461,32 @@ function vReading() {
   const st = T.readStage || {};
   const li = (k, label) => `<li class="${st[k] || ''}"><span class="dot">${st[k] === 'ok' ? '✓' : ''}</span>${label}</li>`;
   return `<div class="narrow hero"><p class="kicker">Reading</p><h1>Reading your profile</h1>
-    <p class="lead">A few seconds. We read what you gave us and put it into one profile.</p>
+    <p class="lead">We read what you gave us and put it into one profile. Keep this page open.</p>
+    ${T.err ? '' : barHtml('read', 'Reading your profile')}
     <ul class="progress">${S.input.linkedin ? li('li', 'Reading your LinkedIn profile') : ''}${S.input.cvText ? li('cv', 'Reading your CV') : ''}${li('merge', 'Putting it together')}${li('match', 'Comparing with club members')}</ul>
     ${T.err ? `<div class="note warn" style="margin-top:18px">${esc(T.err)}</div><div class="row" style="margin-top:14px"><button class="btn" data-act="review">Try again</button><button class="btn ghost" data-act="back-start">Back</button></div>` : ''}
   </div>`;
 }
 
 /* ---- 2. Comparison ---- */
+// A role is current if it has no end date, or its end date has not passed yet.
+function isCurrent(r) {
+  if (!r) return false;
+  const end = String(r.end || '').trim();
+  if (!end || /present|now|current/i.test(end)) return true;
+  const m = end.match(/^(\d{4})(?:-(\d{1,2}))?/);
+  if (!m) return !!r.current;
+  const now = new Date(), y = now.getFullYear(), mo = now.getMonth() + 1;
+  return Number(m[1]) > y || (Number(m[1]) === y && Number(m[2] || 12) >= mo);
+}
+function fmtYm(v) {
+  const m = String(v || '').match(/^(\d{4})(?:-(\d{1,2}))?/);
+  if (!m) return String(v || '');
+  return m[2] ? new Date(Date.UTC(+m[1], +m[2] - 1, 1)).toLocaleDateString('en-GB', {month: 'short', year: 'numeric', timeZone: 'UTC'}) : m[1];
+}
 function vCompare() {
   const p = S.profile || {}, m = S.match || {};
-  const cur = (p.roles || []).find(r => r.current) || (p.roles || [])[0] || {};
+  const cur = (p.roles || []).find(isCurrent) || (p.roles || []).find(r => r.current) || (p.roles || [])[0] || {};
   const members = m.available && m.members && m.members.length ? `
     <h2 style="margin-top:6px">${m.count} ${m.count === 1 ? 'person' : 'people'} in the club came from a background like yours</h2>
     <p class="muted">Shown by role, employer and city only. These are club members, not case studies, and their names stay private.</p>
@@ -423,13 +496,14 @@ function vCompare() {
     <p class="kicker">Profile read</p><h1>${esc(p.name || 'Your profile')}</h1>
     ${p.headline ? `<p class="lead">${esc(p.headline)}</p>` : ''}
     <div class="card" style="margin-top:20px"><dl class="kv">
-      ${cur.title ? `<dt>Now</dt><dd>${esc(cur.title)}${cur.company ? ' at ' + esc(cur.company) : ''}</dd>` : ''}
+      ${cur.title ? `<dt>${isCurrent(cur) ? 'Now' : 'Latest role'}</dt><dd>${esc(cur.title)}${cur.company ? ' at ' + esc(cur.company) : ''}${isCurrent(cur) ? '' : cur.end ? ` <span class="muted">(until ${esc(fmtYm(cur.end))})</span>` : ''}</dd>` : ''}
       ${p.location ? `<dt>Based in</dt><dd>${esc(p.location)}</dd>` : ''}
       ${p.yearsInTech != null ? `<dt>Years in tech</dt><dd>About ${esc(p.yearsInTech)}</dd>` : ''}
       ${p.track ? `<dt>Likely track</dt><dd>${p.track === 'promise' ? 'Exceptional Promise (under five years)' : 'Exceptional Talent (five years or more)'}</dd>` : ''}
       <dt>Read from</dt><dd>${[p.sources && p.sources.linkedin ? 'LinkedIn' : '', p.sources && p.sources.cv ? 'CV' : ''].filter(Boolean).join(' and ') || '-'}</dd>
     </dl>
-    ${(p.conflicts || []).length ? `<div class="note warn" style="margin-top:14px"><b>Your CV and LinkedIn disagree on:</b> ${p.conflicts.map(esc).join('; ')}</div>` : ''}
+    ${p.sources && p.sources.cv && p.sources.linkedin && (p.conflicts || []).length ? `<div class="note warn" style="margin-top:14px"><b>Your CV and LinkedIn disagree on:</b><ul>${p.conflicts.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    ${(p.checks || []).length ? `<div class="note warn" style="margin-top:14px"><b>Worth confirming on the call:</b><ul>${p.checks.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
     ${p.field === 'other' ? `<div class="note warn" style="margin-top:14px">Your profile reads as outside digital technology. This check covers the digital technology route; other fields have their own criteria.</div>` : ''}
     </div>
     <div style="margin-top:22px">${members}</div>
@@ -464,7 +538,8 @@ function vResearch() {
   const s = T.researchStage;
   return `<div class="narrow">${stepper('research')}
     <p class="kicker">Searching</p><h1>Looking for public evidence about your work</h1>
-    <p class="lead">This takes one to three minutes. Keep this page open.</p>
+    <p class="lead">We run several searches and check each result. Keep this page open.</p>
+    ${T.err ? '' : barHtml('research', 'Searching')}
     <ul class="progress">${R_STAGES.map((x, i) => `<li class="${i < s ? 'ok' : i === s ? 'run' : ''}"><span class="dot">${i < s ? '✓' : ''}</span>${x}</li>`).join('')}</ul>
     ${T.err ? `<div class="note warn" style="margin-top:18px">${esc(T.err)}</div><div class="row" style="margin-top:14px"><button class="btn" data-act="start-research">Try again</button><button class="btn ghost" data-act="skip-research">Skip and add evidence myself</button></div>` : ''}
   </div>`;
@@ -548,7 +623,7 @@ function vGaps() {
     <p class="kicker">Fill the gaps</p><h1>Evidence your CV suggests you have</h1>
     <p class="lead">Based on your roles and dates. Tick what you could provide; upload now if you have it to hand.</p>
     <div class="card" style="margin-top:18px">
-      ${!g.loaded ? `<ul class="progress"><li class="run"><span class="dot"></span>Working out what to ask for</li></ul>` : g.items.length ? `<ul class="list">${g.items.map(card).join('')}</ul>` : `<p class="muted">No suggestions this time.</p>`}
+      ${!g.loaded ? `<ul class="progress"><li class="run"><span class="dot"></span>Working out what to ask for</li></ul>${barHtml('gaps', 'Working out what to ask for')}` : g.items.length ? `<ul class="list">${g.items.map(card).join('')}</ul>` : `<p class="muted">No suggestions this time.</p>`}
       ${T.err ? `<p class="err">${esc(T.err)}</p><button class="btn ghost sm" data-act="reload-gaps">Try again</button>` : ''}
     </div>
     <div class="card" style="margin-top:14px"><h3>Upload other evidence</h3>
@@ -583,8 +658,9 @@ function vReferees() {
         <div class="field"><label>&nbsp;</label><button class="btn ghost" data-act="checkref" data-id="${esc(r.id)}" ${r.checking ? 'disabled' : ''}>${r.checking ? 'Checking...' : c ? 'Check again' : 'Check this referee'}</button></div>
         <div class="field full"><label>What they could speak about</label><input class="inp" data-act="ref" data-k="topic" data-id="${esc(r.id)}" value="${esc(r.topic)}" placeholder="e.g. the payments platform we built at Acme"></div>
       </div>
+      ${r.checking ? barHtml('ref:' + r.id, 'Checking this referee', true) : ''}
       ${r.err ? `<p class="err">${esc(r.err)}</p>` : ''}
-      ${c ? refVerdict(c) : ''}
+      ${c && !r.checking ? refVerdict(c) : ''}
     </div>`;
   };
   return `<div class="narrow">${stepper('referees')}
@@ -660,7 +736,7 @@ function caseFile(c, files, opts = {}) {
       <dl class="kv"><dt>Headline</dt><dd>${esc(p.headline || '-')}</dd><dt>Based in</dt><dd>${esc(p.location || '-')}</dd><dt>Years in tech</dt><dd>${esc(p.yearsInTech != null ? p.yearsInTech : '-')}</dd>
       <dt>Sources</dt><dd>${[d.li && d.li.url ? `<a href="${esc(d.li.url)}" target="_blank" rel="noopener">LinkedIn</a>` : '', d.input && d.input.cvName ? 'CV: ' + esc(d.input.cvName) : ''].filter(Boolean).join(' · ') || '-'}</dd></dl>
       ${roles ? `<table class="tbl" style="margin-top:12px"><thead><tr><th>Role</th><th>Company</th><th>Dates</th></tr></thead><tbody>${roles}</tbody></table>` : ''}
-      ${(p.conflicts || []).length ? `<div class="note warn" style="margin-top:12px">CV and LinkedIn disagree: ${p.conflicts.map(esc).join('; ')}</div>` : ''}</div>
+      ${(p.conflicts || []).length ? `<div class="note warn" style="margin-top:12px"><b>CV and LinkedIn disagree:</b><ul>${p.conflicts.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}${(p.checks || []).length ? `<div class="note warn" style="margin-top:12px"><b>Worth confirming:</b><ul>${p.checks.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}</div>
     <div class="card"><h2>Evidence index</h2><p class="small muted">${st.counted} documents across the criteria; mandatory ${Math.min(b.mandatory.length, 2)} of 2; optional sections with 2 documents: ${st.optFull}.</p>
       ${SECTIONS.map(sec).join('') || '<p class="muted">No evidence filed yet.</p>'}
       ${b.none.length ? `<h3 style="margin-top:18px">Not filed</h3><table class="tbl"><tbody>${b.none.map(ev).join('')}</tbody></table>` : ''}</div>
@@ -699,21 +775,26 @@ async function review() {
   if (!i.linkedin && !i.cvText) { T.err = 'Paste your LinkedIn link or upload a CV.'; return render(); }
   if (i.linkedin && !liOk(i.linkedin)) { T.err = 'Use a profile link like linkedin.com/in/your-name'; return render(); }
   i.links = i.links.map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
-  T.err = ''; T.readStage = {}; S.step = 'reading'; render();
+  T.err = ''; T.readStage = {};
+  const parts = (i.linkedin ? EST.linkedin : 0) + (i.cvText ? 300 : 0) + EST.profile + EST.match;
+  let doneMs = 0;
+  const partDone = ms => { doneMs += ms; barNext('read', parts - doneMs, doneMs / parts); };
+  barStart('read', parts);
+  S.step = 'reading'; render();
   const mark = (k, v) => { T.readStage[k] = v; render(); };
   try {
     S.li = null;
     if (i.linkedin) {
       mark('li', 'run');
-      try { S.li = await api('/linkedin', {url: i.linkedin}); mark('li', 'ok'); }
-      catch (e) { if (!i.cvText) throw e; mark('li', 'ok'); toast('LinkedIn could not be read, so we used your CV.'); }
+      try { S.li = await api('/linkedin', {url: i.linkedin}); partDone(EST.linkedin); mark('li', 'ok'); }
+      catch (e) { if (!i.cvText) throw e; partDone(EST.linkedin); mark('li', 'ok'); toast('LinkedIn could not be read, so we used your CV.'); }
     }
-    if (i.cvText) { mark('cv', 'run'); await new Promise(r => setTimeout(r, 300)); mark('cv', 'ok'); }
+    if (i.cvText) { mark('cv', 'run'); await new Promise(r => setTimeout(r, 300)); partDone(300); mark('cv', 'ok'); }
     mark('merge', 'run');
     S.profile = await api('/profile', {linkedin: S.li, cvText: i.cvText, links: i.links});
-    mark('merge', 'ok'); mark('match', 'run');
+    partDone(EST.profile); mark('merge', 'ok'); mark('match', 'run');
     try { S.match = await api('/match', {profile: {...S.profile, linkedinUrl: S.li && S.li.url || ''}}); } catch (e) { S.match = {available: false}; }
-    mark('match', 'ok');
+    barDone('read'); mark('match', 'ok');
     setStep('compare');
   } catch (e) { T.err = errText(e); render(); }
 }
@@ -725,14 +806,15 @@ async function startResearch() {
   try {
     await pushCase();
     if (!S.caseId) throw Object.assign(new Error('save'), {code: 'save_failed', detail: 'Your case could not be saved. Please try again.'});
-    const timer = setInterval(() => { if (T.researchStage < R_STAGES.length - 1) { T.researchStage++; render(); } }, 14000);
+    barStart('research', EST.research);
+    const timer = setInterval(() => { if (T.researchStage < R_STAGES.length - 1) { T.researchStage++; render(); } }, Math.max(EST.research / R_STAGES.length, 8000));
     let r;
     try { r = await api('/research', {}, true); } finally { clearInterval(timer); }
     S.research = {at: r.at, queries: r.queries, notes: r.notes};
     const keep = S.finds.filter(f => f.origin !== 'web');
     const prev = Object.fromEntries(S.finds.filter(f => f.origin === 'web').map(f => [f.url, f.decision]));
     S.finds = r.finds.map(f => ({...f, decision: prev[f.url] || null})).concat(keep);
-    T.researchStage = R_STAGES.length; render();
+    barDone('research'); T.researchStage = R_STAGES.length; render();
     setTimeout(() => setStep('confirm'), 500);
   } catch (e) { T.err = errText(e); render(); }
 }
@@ -774,22 +856,23 @@ async function openFile(id, admin) {
 
 async function loadGaps() {
   T.err = '';
+  barStart('gaps', EST.gaps); render();
   try { await pushCase(); const r = await api('/gaps', {}, true); S.gaps = {loaded: true, items: r.items}; }
   catch (e) { S.gaps.loaded = true; T.err = errText(e); }
-  save(); render();
+  barDone('gaps'); save(); render();
 }
 
 async function checkRef(id) {
   const r = S.referees.find(x => x.id === id); if (!r) return;
   r.err = '';
   if (!liOk(r.url)) { r.err = 'Use a LinkedIn profile link like linkedin.com/in/name'; return render(); }
-  r.checking = true; render();
+  r.checking = true; barStart('ref:' + id, EST.referee); render();
   try {
     await pushCase();
     const others = S.referees.filter(x => x.id !== id && x.check && x.check.company).map(x => x.check.company);
     r.check = await api('/referee', {url: r.url, relation: r.relation, since: r.since, topic: r.topic, others}, true);
   } catch (e) { r.err = errText(e); }
-  r.checking = false; save(); render();
+  barDone('ref:' + id); r.checking = false; save(); render();
 }
 
 // Calendar link with the person's name, email and case number filled in (Calendly reads name, email and utm_content).
@@ -917,6 +1000,7 @@ document.addEventListener('keydown', e => {
 if (S.step === 'reading') S.step = S.profile ? 'compare' : 'start';
 if (S.step === 'research') S.step = S.research ? 'confirm' : 'proceed';
 render();
+loadTimings();
 if (USER && !ADVISER) resumeFromServer();
 </script>
 </body>

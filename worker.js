@@ -1,5 +1,5 @@
 /**
- * Global Talent Club platform API, version 5 (Cloudflare Worker)
+ * Global Talent Club platform API, version 6 (Cloudflare Worker)
  *
  * Public (no sign-in, limited per IP per day)
  *   GET  /health     which services are switched on
@@ -55,7 +55,7 @@ const tokenCache = new Map();
 let schemaReady = false;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
     const allowed = String(env.ALLOWED_ORIGINS || DEFAULT_ORIGINS).split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean);
     const okOrigin = allowed.includes('*') || allowed.includes(origin);
@@ -72,8 +72,16 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, version: 5, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+        return json({ok: true, version: 6, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
           db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
+      }
+      if (path === '/timings') {
+        // Average time each step takes, so the page can show an honest countdown.
+        await ensureSchema(env);
+        const r = await env.DB.prepare("SELECT k, n FROM usage WHERE k LIKE 'avg:%'").all();
+        const out = {};
+        for (const row of r.results || []) out[String(row.k).slice(4)] = row.n;
+        return json(out, 200, {...cors, 'Cache-Control': 'public, max-age=300'});
       }
       if (request.method !== 'POST') return json({error: 'method_not_allowed'}, 405, cors);
       await ensureSchema(env);
@@ -83,8 +91,8 @@ export default {
       if (path === '/linkedin' || path === '/profile' || path === '/match') {
         await limit(env, path.slice(1) + ':ip:' + ip, LIMITS[path.slice(1)]);
         const body = await request.json().catch(() => ({}));
-        if (path === '/linkedin') return json(await linkedin(body, env), 200, cors);
-        if (path === '/profile') return json(await profile(body, env), 200, cors);
+        if (path === '/linkedin') return json(await timed(env, ctx, 'linkedin', () => linkedin(body, env), 1500), 200, cors);
+        if (path === '/profile') return json(await timed(env, ctx, 'profile', () => profile(body, env)), 200, cors);
         return json(await match(body, env), 200, cors);
       }
 
@@ -103,9 +111,9 @@ export default {
         case '/case/load': return json({case: caseOut(await getCase(env, user))}, 200, cors);
         case '/case/save': return json(await saveCase(env, user, body), 200, cors);
         case '/case/submit': return json(await submitCase(env, user, body), 200, cors);
-        case '/research': await limit(env, 'research:' + user.sub, LIMITS.research); return json(await research(env, user), 200, cors);
-        case '/gaps': await limit(env, 'gaps:' + user.sub, LIMITS.gaps); return json(await gaps(env, user), 200, cors);
-        case '/referee': await limit(env, 'referee:' + user.sub, LIMITS.referee); return json(await referee(env, user, body), 200, cors);
+        case '/research': await limit(env, 'research:' + user.sub, LIMITS.research); return json(await timed(env, ctx, 'research', () => research(env, user)), 200, cors);
+        case '/gaps': await limit(env, 'gaps:' + user.sub, LIMITS.gaps); return json(await timed(env, ctx, 'gaps', () => gaps(env, user)), 200, cors);
+        case '/referee': await limit(env, 'referee:' + user.sub, LIMITS.referee); return json(await timed(env, ctx, 'referee', () => referee(env, user, body)), 200, cors);
         case '/meta': await limit(env, 'meta:' + user.sub, LIMITS.meta); return json(await meta(body), 200, cors);
         case '/admin/cases': admin(env, user); return json(await adminCases(env), 200, cors);
         case '/admin/case': admin(env, user); return json(await adminCase(env, body), 200, cors);
@@ -136,6 +144,19 @@ async function ensureSchema(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS usage (k TEXT PRIMARY KEY, n INTEGER)')
   ]);
   schemaReady = true;
+}
+
+// Runs a step and keeps a running average of how long it takes (newest run counts 30%).
+async function timed(env, ctx, task, fn, minMs = 0) {
+  const t0 = Date.now();
+  const out = await fn();
+  const ms = Date.now() - t0;
+  if (ms >= minMs) {
+    const p = env.DB.prepare('INSERT INTO usage (k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n = CAST(n * 0.7 + ? * 0.3 AS INTEGER)')
+      .bind('avg:' + task, ms, ms).run().catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+  }
+  return out;
 }
 
 async function limit(env, key, max) {
@@ -347,7 +368,10 @@ async function claudeSearch(env, system, prompt, maxUses) {
 
 /* ---------- Profile merge ---------- */
 const PROFILE_SYSTEM = `You turn a person's LinkedIn data and CV text into one structured profile for a UK Global Talent (digital technology) pre-check.
-Rules: use only facts present in the inputs; never invent. Dates as YYYY-MM or YYYY. If LinkedIn and the CV disagree, keep the more detailed fact and list the disagreement in "conflicts".
+Rules: use only facts present in the inputs; never invent. Dates as YYYY-MM or YYYY.
+"conflicts": only when BOTH a LinkedIn profile and a CV are given. List up to 3 facts on which they disagree that matter for the case (current role, role dates, years in tech). Keep the more detailed fact in the profile. With only one source, "conflicts" is empty.
+"checks": up to 3 points in the profile worth confirming because they change the current role, years in tech or the track, for example no current role listed, or the About section claiming more years than the roles show. Each point is one short sentence. Ignore small things such as overlapping study dates or a job starting the year a degree ended.
+A role is "current" only if it has no end date or the end date is in the future.
 "productLed" is true when the employer sells its own digital product, platform or hardware as its main revenue; false for consultancies, agencies, outsourcing, banks or non-tech firms; null if unclear.
 "yearsInTech" counts years working in digital technology, including founding, contracting and freelance. "track" is "talent" for 5 or more years, otherwise "promise".
 "nameVariants" lists other spellings: Latin transliterations and the native-script form if the person is likely to have one. Keep it under 6.
@@ -374,9 +398,12 @@ Return this JSON:
 "roles":[{"title":"","company":"","start":"","end":"","current":false,"productLed":null,"seniority":"founder|executive|lead|individual"}],
 "education":[{"school":"","degree":"","year":""}],
 "handles":{"github":"","website":"","x":"","telegram":"","other":[]},
-"products":[],"highlights":[],"talks":[],"publications":[],"awards":[],"conflicts":[]}`;
+"products":[],"highlights":[],"talks":[],"publications":[],"awards":[],"conflicts":[],"checks":[]}`;
   const out = await askJson(env, PROFILE_SYSTEM, prompt, {max: 3500});
   out.sources = {linkedin: !!li, cv: cv.length >= 200, links};
+  const list = a => (Array.isArray(a) ? a : []).map(x => String(x).trim().slice(0, 300)).filter(Boolean).slice(0, 3);
+  out.conflicts = out.sources.linkedin && out.sources.cv ? list(out.conflicts) : [];
+  out.checks = list(out.checks);
   return out;
 }
 function trimProfile(p) {
