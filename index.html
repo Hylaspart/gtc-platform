@@ -123,6 +123,10 @@ h3{font-size:16px;font-weight:600;line-height:1.3}
 .pbar-txt{margin-top:8px;font-size:14px;color:var(--muted)}
 .pbar.sm{margin-top:12px;max-width:none}.pbar.sm .pbar-track{height:6px}.pbar.sm .pbar-txt{font-size:13px;margin-top:6px}
 .note ul{margin:6px 0 0;padding-left:18px}
+.allme{display:flex;align-items:flex-start;gap:12px;cursor:pointer}
+.allme input{width:20px;height:20px;margin-top:3px;accent-color:var(--blue);flex:none}
+details.left summary{cursor:pointer;font-weight:600;color:var(--ink)}
+details.left .item{padding:10px 0;border-top:1px solid var(--line)}
 .ref{border:1px solid var(--line);border-radius:var(--r);background:#fff;padding:16px}
 .ref+.ref{margin-top:12px}
 .ref .g{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
@@ -189,7 +193,7 @@ const STEPS = [['start', 'Your profile'], ['compare', 'Club comparison'], ['proc
 
 /* ============ State ============ */
 const blank = () => ({v: 2, step: 'start', input: {linkedin: '', cvName: '', cvText: '', links: []}, li: null, profile: null, match: null,
-  consent: false, caseId: null, caseNumber: null, status: 'draft', research: null, finds: [], uploads: [], gaps: {loaded: false, items: []},
+  consent: false, caseId: null, caseNumber: null, status: 'draft', research: null, finds: [], leftOut: [], allMine: false, uploads: [], gaps: {loaded: false, items: []},
   referees: [newRef(), newRef(), newRef()], submitted: null, freshNext: false});
 function newRef() { return {id: uid('r'), url: '', relation: '', since: '', topic: '', check: null}; }
 let S = load() || blank();
@@ -564,12 +568,22 @@ function vConfirm() {
   const strong = web.filter(f => f.match === 'strong'), possible = web.filter(f => f.match !== 'strong');
   const manual = S.finds.filter(f => f.origin === 'manual');
   const open = web.filter(f => !f.decision).length;
+  const mine = web.filter(f => f.decision === 'me').length, notMine = web.filter(f => f.decision === 'not').length, irr = web.filter(f => f.decision === 'irrelevant').length;
+  const left = S.leftOut || [];
   return `<div class="narrow">${stepper('confirm')}
     <p class="kicker">Is this you?</p><h1>${web.length ? `We found ${web.length} ${web.length === 1 ? 'item' : 'items'} that may be about you` : 'We found little about you online'}</h1>
     <p class="lead">${web.length ? 'Tell us which ones are yours. Only what you confirm is used.' : 'That is common. Add links you know about below, and in the next steps you can upload documents.'}</p>
     ${S.research && S.research.notes ? `<p class="small muted">${esc(S.research.notes)}</p>` : ''}
+    ${web.length ? `<div class="card" style="margin-top:18px"><label class="allme"><input type="checkbox" data-act="allmine" ${S.allMine ? 'checked' : ''}>
+      <span><b style="color:var(--ink)">All of these are me</b><span class="small muted" style="display:block;margin-top:2px">Tick this, then press <b>Not me</b> or <b>Me, but not relevant</b> on any that don't fit.</span></span></label>
+      <p class="small" style="margin:10px 0 0">${mine} of ${web.length} marked as yours${notMine ? ` · ${notMine} not you` : ''}${irr ? ` · ${irr} not relevant` : ''}${open ? ` · ${open} not answered` : ''}</p>
+      ${S.allMine && possible.some(f => f.decision === 'me') ? `<div class="note warn" style="margin-top:10px">${possible.filter(f => f.decision === 'me').length} of these are only possible matches (same name and field). Check them in <b>Possibly you</b> below.</div>` : ''}</div>` : ''}
     ${strong.length ? `<div class="card" style="margin-top:18px"><h3>Found about you</h3><ul class="list" style="margin-top:6px">${strong.map(findCard).join('')}</ul></div>` : ''}
     ${possible.length ? `<div class="card" style="margin-top:14px"><h3>Possibly you</h3><p class="small muted" style="margin:4px 0 0">Same name and field, but nothing more specific. Check these carefully.</p><ul class="list" style="margin-top:6px">${possible.map(findCard).join('')}</ul></div>` : ''}
+    ${left.length ? `<div class="card" style="margin-top:14px"><details class="left"><summary>Left out: ${left.length} ${left.length === 1 ? 'item' : 'items'} about you that don't count</summary>
+      <p class="small muted" style="margin:8px 0 6px">The endorsing body looks for recognition in the last five years, and only evidence about your digital technology work counts. Add one back if you think it should be used.</p>
+      ${left.map(f => `<div class="item"><span class="grow"><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.title || f.url)}</a><div class="small muted">${esc(f.source || host(f.url))}${f.date ? ' · ' + esc(fmtDate(f.date)) : ''} · ${esc(f.reason || 'Left out')}</div></span><button class="btn ghost sm" data-act="addback" data-id="${esc(f.id)}">Add back</button></div>`).join('')}
+    </details></div>` : ''}
     <div class="card" style="margin-top:14px"><h3>Anything we missed?</h3>
       <p class="small muted" style="margin:4px 0 10px">Add a link to a talk, article, repository, product page or award.</p>
       ${manual.length ? `<ul class="list">${manual.map(f => `<li class="item" style="border:0"><span class="grow"><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.title || f.url)}</a><div class="small muted">${esc(f.source || host(f.url))}${f.date ? ' · ' + esc(fmtDate(f.date)) : ''}</div></span>${critSelect(f.id, f.criterion)}<button class="lnk" data-act="delfind" data-id="${esc(f.id)}">Remove</button></li>`).join('')}</ul>` : ''}
@@ -814,6 +828,7 @@ async function startResearch() {
     const keep = S.finds.filter(f => f.origin !== 'web');
     const prev = Object.fromEntries(S.finds.filter(f => f.origin === 'web').map(f => [f.url, f.decision]));
     S.finds = r.finds.map(f => ({...f, decision: prev[f.url] || null})).concat(keep);
+    S.leftOut = Array.isArray(r.leftOut) ? r.leftOut : []; S.allMine = false;
     barDone('research'); T.researchStage = R_STAGES.length; render();
     setTimeout(() => setStep('confirm'), 500);
   } catch (e) { T.err = errText(e); render(); }
@@ -928,6 +943,13 @@ document.addEventListener('click', e => {
     case 'skip-research': setStep('confirm'); break;
     case 'decide': { const f = S.finds.find(x => x.id === id); if (f) { f.decision = f.decision === el.dataset.v ? null : el.dataset.v; save(); render(); } break; }
     case 'delfind': S.finds = S.finds.filter(x => x.id !== id); save(); render(); break;
+    case 'addback': {
+      const f = (S.leftOut || []).find(x => x.id === id); if (!f) break;
+      S.leftOut = S.leftOut.filter(x => x.id !== id);
+      const {reason, ...item} = f;
+      S.finds.push({...item, decision: S.allMine ? 'me' : null, criterion: item.criterion === 'none' ? 'mandatory' : item.criterion});
+      save(); render(); break;
+    }
     case 'addurl': addUrl(); break;
     case 'to-map': setStep('map'); break;
     case 'back-confirm': setStep('confirm'); break;
@@ -976,6 +998,12 @@ document.addEventListener('change', e => {
   const a = el.dataset.act;
   if (a === 'crit') return setCriterion(el.dataset.id, el.value);
   if (a === 'consent') { S.consent = el.checked; save(); render(); return; }
+  if (a === 'allmine') {
+    // Tick: every web find becomes "This is me". Untick: clear the ones still marked "me".
+    S.allMine = el.checked;
+    S.finds.filter(f => f.origin === 'web').forEach(f => { if (S.allMine) f.decision = 'me'; else if (f.decision === 'me') f.decision = null; });
+    save(); render(); return;
+  }
   if (a === 'ref') { const r = S.referees.find(x => x.id === el.dataset.id); if (r) { r[el.dataset.k] = el.value; if (el.dataset.k === 'url') r.check = null; save(); } return; }
   if (a === 'adminstatus') { api('/admin/status', {id: el.dataset.id, status: el.value}, true).then(() => toast('Status saved')).catch(x => toast(errText(x))); return; }
 });

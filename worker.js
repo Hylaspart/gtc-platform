@@ -1,5 +1,5 @@
 /**
- * Global Talent Club platform API, version 6 (Cloudflare Worker)
+ * Global Talent Club platform API, version 7 (Cloudflare Worker)
  *
  * Public (no sign-in, limited per IP per day)
  *   GET  /health     which services are switched on
@@ -72,7 +72,7 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, version: 6, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+        return json({ok: true, version: 7, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
           db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
       }
       if (path === '/timings') {
@@ -430,7 +430,24 @@ You search the public web for ONE specific person, keep only items that are clea
 You do not judge whether anything is strong enough, meets a criterion, or improves their chances. You describe what the item is and where it would be filed.
 Never invent a URL, title or date: every item must come from a page you saw in your search results.
 Namesakes are the main risk. An item is "strong" only if it shares the person's name AND at least one of: an employer, a product, a project, a handle or a role from the profile, in a matching period. "possible" if it shares the name and the field but nothing more specific. Drop anything weaker.
-Headings: mandatory (recognition by others: press, talks, awards, judging, interviews), opt1 (innovation as a founder or senior executive of a product-led company), opt2 (innovation as an employee in a new digital field), opt3 (contribution outside work: open source, mentoring, community, teaching, meetups), opt4 (technical, commercial or entrepreneurial contributions: launches, revenue, growth, architecture), opt5 (research, papers, patents), business (company records, funding, accounts), none (about them but not useful).`;
+Headings: mandatory (recognition by others: press, talks, awards, judging, interviews), opt1 (innovation as a founder or senior executive of a product-led company), opt2 (innovation as an employee in a new digital field), opt3 (contribution outside work: open source, mentoring, community, teaching, meetups), opt4 (technical, commercial or entrepreneurial contributions: launches, revenue, growth, architecture), opt5 (research, papers, patents), business (company records, funding, accounts), none (about them but not useful).
+Only the last five years count: the endorsing body looks for recognition in the last 5 years. Put an item in "leftOut" instead of "finds" when it is older than five years, when it is not about the person's digital technology work (sport, hobbies, personal life, a non-tech career), or when it is a job advert or a directory page that only lists the name. Give a short reason for each.`;
+
+function fiveYearsAgo() { const d = new Date(); d.setUTCFullYear(d.getUTCFullYear() - 5); return d.toISOString().slice(0, 10); }
+// True when a date (YYYY, YYYY-MM or YYYY-MM-DD) is more than five years ago. A year on its own counts as the end of that year.
+function olderThanFive(date) {
+  const m = String(date || '').match(/^(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?/);
+  if (!m) return false;
+  const when = new Date(Date.UTC(+m[1], m[2] ? +m[2] - 1 : 11, m[3] ? +m[3] : 28));
+  return when.toISOString().slice(0, 10) < fiveYearsAgo();
+}
+// Cut text at the end of a sentence instead of in the middle of a word.
+function sentences(t, max) {
+  t = String(t || '').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max), end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('.'));
+  return end > max * 0.4 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, '') + '...';
+}
 
 function researchPrompt(p, links) {
   return `Today is ${today()}. Research this person.
@@ -439,14 +456,15 @@ ${JSON.stringify({name: p.name, nameVariants: p.nameVariants, headline: p.headli
   education: p.education, handles: p.handles, products: p.products, talks: p.talks, publications: p.publications, awards: p.awards}).slice(0, 9000)}
 LINKS THE USER GAVE: ${(links || []).join(', ') || 'none'}
 
-Search plan: combine the name (and its variants) with employers, products, handles and city. Look for press and trade media, conference and meetup talks, podcasts and video interviews, GitHub and open source, Product Hunt and app stores, company and funding news, Google Scholar, arXiv and patents, awards and jury lists, mentoring and accelerator pages. Search in English and in the main language of the countries the person worked in. Focus on the last five years but keep older items if they are clearly about them.
+Search plan: combine the name (and its variants) with employers, products, handles and city. Look for press and trade media, conference and meetup talks, podcasts and video interviews, GitHub and open source, Product Hunt and app stores, company and funding news, Google Scholar, arXiv and patents, awards and jury lists, mentoring and accelerator pages. Search in English and in the main language of the countries the person worked in. Focus on the last five years (since ${fiveYearsAgo()}).
 
 Return JSON only:
 {"finds":[{"title":"","url":"","source":"site name","date":"YYYY-MM-DD or YYYY-MM or YYYY or empty","snippet":"one sentence in your own words, under 200 characters",
 "type":"press|talk|podcast|video|code|product|company|funding|research|patent|award|judging|mentoring|community|other",
 "match":"strong|possible","matchReason":"which profile facts it shares","criterion":"mandatory|opt1|opt2|opt3|opt4|opt5|business|none"}],
-"notes":"one or two sentences on what you could and could not find"}
-At most 25 finds, strongest first. No duplicates of the same page.`;
+"leftOut":[{"title":"","url":"","source":"","date":"","reason":"older than five years|not about their tech work|job advert or directory listing"}],
+"notes":"one or two short sentences, under 300 characters, on what you could and could not find"}
+At most 25 finds, strongest first, and at most 10 leftOut items about this person (never namesakes). No duplicates of the same page.`;
 }
 
 async function research(env, user) {
@@ -459,20 +477,36 @@ async function research(env, user) {
   let out = {};
   try { out = parseJson(text); } catch (e) { out = {finds: [], notes: 'The research answer could not be read.'}; }
   const used = new Set();
-  const finds = (Array.isArray(out.finds) ? out.finds : []).map((f, i) => {
-    const url = String(f && f.url || '').trim();
+  const verify = url => {
     const key = normUrl(url);
     if (!/^https?:\/\//i.test(url) || !key || used.has(key)) return null;
     const keyNoQuery = key.split('?')[0];
-    const verified = seen.has(key) || [...seen].some(s => s.split('?')[0] === keyNoQuery);
-    if (!verified) return null;
+    if (!(seen.has(key) || [...seen].some(s => s.split('?')[0] === keyNoQuery))) return null;
     used.add(key);
-    return {id: 'w' + Date.now().toString(36) + i, url, title: String(f.title || '').slice(0, 220), source: String(f.source || '').slice(0, 80),
+    return key;
+  };
+  const kept = [], leftOut = [];
+  (Array.isArray(out.finds) ? out.finds : []).forEach((f, i) => {
+    const url = String(f && f.url || '').trim();
+    if (!verify(url)) return;
+    const item = {id: 'w' + Date.now().toString(36) + i, url, title: String(f.title || '').slice(0, 220), source: String(f.source || '').slice(0, 80),
       date: String(f.date || '').slice(0, 10), snippet: String(f.snippet || '').slice(0, 240), type: String(f.type || 'other').slice(0, 20),
       match: f.match === 'strong' ? 'strong' : 'possible', matchReason: String(f.matchReason || '').slice(0, 200),
       criterion: CRITERIA.includes(f.criterion) ? f.criterion : 'none', decision: null, origin: 'web'};
-  }).filter(Boolean).slice(0, 25);
-  const result = {at: Date.now(), queries: queries.slice(0, 30), finds, notes: String(out.notes || '').slice(0, 400)};
+    // Enforced here too, so it never depends on the model alone.
+    if (olderThanFive(item.date)) leftOut.push({...item, reason: 'Older than five years'});
+    else if (item.criterion === 'none') leftOut.push({...item, reason: 'Not evidence for any of the criteria'});
+    else kept.push(item);
+  });
+  (Array.isArray(out.leftOut) ? out.leftOut : []).forEach((f, i) => {
+    const url = String(f && f.url || '').trim();
+    if (!verify(url)) return;
+    leftOut.push({id: 'x' + Date.now().toString(36) + i, url, title: String(f.title || '').slice(0, 220), source: String(f.source || '').slice(0, 80),
+      date: String(f.date || '').slice(0, 10), snippet: '', type: 'other', match: 'strong', matchReason: '', criterion: 'none', decision: null, origin: 'web',
+      reason: String(f.reason || 'Left out').slice(0, 120).replace(/^./, ch => ch.toUpperCase())});
+  });
+  const finds = kept.slice(0, 25);
+  const result = {at: Date.now(), queries: queries.slice(0, 30), finds, leftOut: leftOut.slice(0, 15), notes: sentences(out.notes, 320)};
   c.data.research = result;
   await writeData(env, row.id, c.data);
   return result;
