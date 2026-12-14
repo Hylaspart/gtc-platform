@@ -203,7 +203,7 @@ const T = {busy: false, err: '', readStage: null, researchStage: 0, bars: {}};
 /* ---- Progress bars with a time estimate ----
    EST holds how long each step usually takes (ms). The Worker keeps a running average of real runs
    at /timings; the page loads it at start and falls back to these numbers. */
-const EST = {linkedin: 15000, profile: 45000, match: 1500, research: 120000, gaps: 15000, referee: 12000};
+const EST = {linkedin: 15000, profile: 45000, match: 1500, research: 120000, gaps: 15000, referee: 12000, prefill: 15000};
 async function loadTimings() {
   try {
     const r = await fetch(CONFIG.apiBase + '/timings').then(x => x.json());
@@ -277,6 +277,7 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&am
 function toast(msg) { const d = document.createElement('div'); d.textContent = msg; $('#toast').appendChild(d); setTimeout(() => d.remove(), 4200); }
 function initials(s) { return String(s || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '?'; }
 function host(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return ''; } }
+function liKey(u) { const m = String(u || '').match(/linkedin\.com\/in\/([^/?#\s]+)/i); return m ? decodeURIComponent(m[1]).toLowerCase() : ''; }
 function liOk(u) { return /^(?:https?:\/\/)?(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com\/in\/[^/?#\s]+/i.test(String(u || '').trim()); }
 function fmtDate(d) {
   if (!d) return '';
@@ -419,7 +420,19 @@ function render() {
   const app = $('#app');
   if (ADVISER) return renderAdviser(app);
   const fn = {start: vStart, reading: vReading, compare: vCompare, proceed: vProceed, research: vResearch, confirm: vConfirm, map: vMap, gaps: vGaps, referees: vReferees, result: vResult}[S.step] || vStart;
+  // Keep the cursor where it was, so a redraw while someone is typing doesn't throw them out of the field.
+  const ae = document.activeElement;
+  let keep = null;
+  if (ae && app.contains(ae) && ae.dataset && ae.dataset.act && (ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && !/^(file|checkbox|radio|button|submit)$/.test(ae.type)))) {
+    keep = {act: ae.dataset.act, k: ae.dataset.k || '', id: ae.dataset.id || '', n: ae.dataset.n || ''};
+    try { keep.s = ae.selectionStart; keep.e = ae.selectionEnd; } catch (e) {}
+  }
   app.innerHTML = fn();
+  if (keep) {
+    const q = `[data-act="${keep.act}"]` + (keep.k ? `[data-k="${keep.k}"]` : '') + (keep.id ? `[data-id="${CSS.escape(keep.id)}"]` : '') + (keep.n ? `[data-n="${keep.n}"]` : '');
+    const el = app.querySelector(q);
+    if (el && el.focus) { el.focus({preventScroll: true}); try { if (keep.s != null) el.setSelectionRange(keep.s, keep.e); } catch (e) {} }
+  }
   after();
 }
 function stepper(k) {
@@ -660,7 +673,7 @@ function refVerdict(c) {
   return `<div class="verdict ${esc(c.verdict)}"><b>${label}</b>${who ? ' · ' + who : ''}${peak}
     ${grouped ? list('Rule not met', (c.blockers || []).map(b => b.detail)) + list('Needs checking', c.needsChecking) + list('Looks fine', c.looksFine) : list('', c.reasons)}</div>`;
 }
-const RELS = ['Manager', 'Co-founder', 'Investor', 'Client', 'Collaborator', 'Board member', 'Other'];
+const RELS = ['Manager', 'Co-founder', 'Colleague', 'Investor', 'Client', 'Collaborator', 'Board member', 'Other'];
 function vReferees() {
   const ref = (r, n) => {
     const c = r.check;
@@ -672,6 +685,8 @@ function vReferees() {
         <div class="field"><label>&nbsp;</label><button class="btn ghost" data-act="checkref" data-id="${esc(r.id)}" ${r.checking ? 'disabled' : ''}>${r.checking ? 'Checking...' : c ? 'Check again' : 'Check this referee'}</button></div>
         <div class="field full"><label>What they could speak about</label><input class="inp" data-act="ref" data-k="topic" data-id="${esc(r.id)}" value="${esc(r.topic)}" placeholder="e.g. the payments platform we built at Acme"></div>
       </div>
+      ${r.prefilling ? `<p class="small muted" style="margin:12px 0 0">Reading their profile to fill in how you know each other</p>${barHtml('pre:' + r.id, 'Reading their profile', true)}` : ''}
+      ${!r.prefilling && r.basis ? `<p class="small muted" style="margin:10px 0 0">${r.auto && (r.auto.relation || r.auto.since) ? `<b style="color:var(--ink)">Filled in from your two LinkedIn profiles:</b> ${esc(r.basis)} Change it if it's not right.` : `${esc(r.basis)} Please fill these in yourself.`}</p>` : ''}
       ${r.checking ? barHtml('ref:' + r.id, 'Checking this referee', true) : ''}
       ${r.err ? `<p class="err">${esc(r.err)}</p>` : ''}
       ${c && !r.checking ? refVerdict(c) : ''}
@@ -889,6 +904,32 @@ async function checkRef(id) {
   barDone('ref:' + id); r.checking = false; save(); render();
 }
 
+// When a referee's LinkedIn link is in place, read both profiles and suggest "How they know you" and "Since".
+// The person can change either; a value they chose themselves is never overwritten.
+const prefillTimers = {};
+function schedulePrefill(id, now) { clearTimeout(prefillTimers[id]); prefillTimers[id] = setTimeout(() => prefillRef(id), now ? 0 : 900); }
+async function prefillRef(id) {
+  const r = S.referees.find(x => x.id === id);
+  if (!r || !USER || !liOk(r.url) || r.prefilling) return;
+  const key = liKey(r.url);
+  if (!key || r.prefillFor === key) return;
+  r.prefilling = true; r.prefillFor = key; r.basis = ''; barStart('pre:' + id, EST.prefill); render();
+  let p = null;
+  try { await pushCase(); p = await api('/referee/prefill', {url: r.url}, true); } catch (e) { p = null; }
+  const cur = S.referees.find(x => x.id === id);
+  barDone('pre:' + id);
+  if (!cur) return render();
+  cur.prefilling = false;
+  if (liKey(cur.url) !== key) { cur.prefillFor = ''; save(); render(); return schedulePrefill(id, true); } // link changed meanwhile
+  if (p) {
+    cur.auto = cur.auto || {};
+    if (p.relation && (!cur.relation || cur.auto.relation)) { cur.relation = p.relation; cur.auto.relation = true; }
+    if (p.since && (!cur.since || cur.auto.since)) { cur.since = p.since; cur.auto.since = true; }
+    cur.basis = p.basis || '';
+  } else { cur.prefillFor = ''; cur.basis = ''; }
+  save(); render();
+}
+
 // Calendar link with the person's name, email and case number filled in (Calendly reads name, email and utm_content).
 function bookingLink() {
   if (!CONFIG.bookingUrl) return '';
@@ -1003,13 +1044,27 @@ document.addEventListener('change', e => {
     S.finds.filter(f => f.origin === 'web').forEach(f => { if (S.allMine) f.decision = 'me'; else if (f.decision === 'me') f.decision = null; });
     save(); render(); return;
   }
-  if (a === 'ref') { const r = S.referees.find(x => x.id === el.dataset.id); if (r) { r[el.dataset.k] = el.value; if (el.dataset.k === 'url') r.check = null; save(); } return; }
+  if (a === 'ref') {
+    const r = S.referees.find(x => x.id === el.dataset.id); if (!r) return;
+    const k = el.dataset.k;
+    r[k] = el.value;
+    if (k === 'relation' || k === 'since') r.auto = {...(r.auto || {}), [k]: false}; // the person's own answer wins
+    if (k === 'url') { r.check = null; schedulePrefill(r.id, true); }
+    save(); return;
+  }
   if (a === 'adminstatus') { api('/admin/status', {id: el.dataset.id, status: el.value}, true).then(() => toast('Status saved')).catch(x => toast(errText(x))); return; }
 });
 document.addEventListener('input', e => {
   const el = e.target, a = el.dataset.act;
   if (a === 'li') { S.input.linkedin = el.value; if (T.err) { T.err = ''; const x = document.querySelector('.inbox .err'); if (x) x.remove(); } save(); }
   if (a === 'link') { S.input.links[Number(el.dataset.n)] = el.value; save(); }
+  if (a === 'ref') {
+    const r = S.referees.find(x => x.id === el.dataset.id); if (!r) return;
+    const k = el.dataset.k;
+    if (k === 'url' || k === 'topic') r[k] = el.value;
+    if (k === 'url') { if (liKey(el.value) !== r.prefillFor) { r.check = null; } schedulePrefill(r.id); }
+    save();
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.id === 'li') { e.preventDefault(); review(); }

@@ -1,5 +1,5 @@
 /**
- * Global Talent Club platform API, version 7 (Cloudflare Worker)
+ * Global Talent Club platform API, version 8 (Cloudflare Worker)
  *
  * Public (no sign-in, limited per IP per day)
  *   GET  /health     which services are switched on
@@ -45,7 +45,7 @@ const DEFAULT_ORIGINS = 'https://hylaspart.github.io';
 const DEFAULT_ACTOR = 'harvestapi~linkedin-profile-scraper';
 const MONTHS = {jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12,
   'янв':1, 'фев':2, 'мар':3, 'апр':4, 'май':5, 'мая':5, 'июн':6, 'июл':7, 'авг':8, 'сен':9, 'окт':10, 'ноя':11, 'дек':12};
-const LIMITS = {linkedin: 25, profile: 20, match: 40, research: 4, gaps: 10, referee: 20, meta: 80, upload: 60};
+const LIMITS = {linkedin: 25, profile: 20, match: 40, research: 4, gaps: 10, referee: 20, meta: 80, upload: 60, prefill: 40};
 const MAX_FILE = 10 * 1024 * 1024;
 const FILE_TYPES = /^(application\/pdf|image\/(png|jpe?g|webp|gif)|application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document|application\/msword|text\/plain)$/i;
 const CRITERIA = ['mandatory', 'opt1', 'opt2', 'opt3', 'opt4', 'opt5', 'business', 'none'];
@@ -72,7 +72,7 @@ export default {
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     try {
       if (path === '/' || path === '/health') {
-        return json({ok: true, version: 7, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
+        return json({ok: true, version: 8, linkedin: !!env.APIFY_TOKEN, ai: !!env.ANTHROPIC_API_KEY, auth: !!env.GOOGLE_CLIENT_ID,
           db: !!env.DB, files: env.FILES ? 'r2' : env.FILES_KV ? 'kv' : null, match: !!env.MATCH_API}, 200, cors);
       }
       if (path === '/timings') {
@@ -114,6 +114,7 @@ export default {
         case '/research': await limit(env, 'research:' + user.sub, LIMITS.research); return json(await timed(env, ctx, 'research', () => research(env, user)), 200, cors);
         case '/gaps': await limit(env, 'gaps:' + user.sub, LIMITS.gaps); return json(await timed(env, ctx, 'gaps', () => gaps(env, user)), 200, cors);
         case '/referee': await limit(env, 'referee:' + user.sub, LIMITS.referee); return json(await timed(env, ctx, 'referee', () => referee(env, user, body)), 200, cors);
+        case '/referee/prefill': await limit(env, 'prefill:' + user.sub, LIMITS.prefill); return json(await timed(env, ctx, 'prefill', () => refPrefill(env, user, body)), 200, cors);
         case '/meta': await limit(env, 'meta:' + user.sub, LIMITS.meta); return json(await meta(body), 200, cors);
         case '/admin/cases': admin(env, user); return json(await adminCases(env), 200, cors);
         case '/admin/case': admin(env, user); return json(await adminCase(env, body), 200, cors);
@@ -615,6 +616,90 @@ OTHER REFEREES' CURRENT COMPANIES: ${others.length ? JSON.stringify(others) : 'n
   res.checkedAt = Date.now();
   return res;
 }
+/* ---------- Referee pre-fill: how they know the applicant, and since when ---------- */
+const RELATIONS = ['Manager', 'Co-founder', 'Colleague', 'Investor', 'Client', 'Collaborator', 'Board member', 'Other'];
+const PREFILL_SCHEMA = {type: 'object', properties: {relation: {type: 'string', enum: [...RELATIONS, '']}, since: S_STR, basis: S_STR},
+  required: ['relation', 'since', 'basis'], additionalProperties: false};
+const PREFILL_SYSTEM = `You compare two LinkedIn profiles: an applicant's, and a person the applicant may ask for a recommendation letter (the referee). Work out how the referee most likely knows the applicant and since when, using only what the two profiles show.
+relation, from the applicant's side:
+- "Manager": the referee was the applicant's boss at a shared employer (a more senior title at the same company in the same period).
+- "Co-founder": both are founders of the same company.
+- "Colleague": any other shared employer. If the referee appears to have worked under the applicant, still use "Colleague" and say so in basis.
+- "Investor": the referee works at a fund or invests as an angel and the applicant's company appears in their profile.
+- "Client", "Collaborator" or "Board member": only when the profiles show that link.
+- "Other": a shared school or another visible link.
+- "": the profiles show no link.
+since: the month (YYYY-MM) the shared period began, or "" if unknown. Never in the future.
+basis: one short plain sentence on what you based it on, for example "Both at Splatica since Oct 2025: you as co-founder, them as researcher." If there is no visible link, say that nothing shared is visible on LinkedIn.`;
+
+function normCo(v) {
+  return String(v || '').toLowerCase()
+    .replace(/\b(ltd|limited|llc|llp|inc|plc|gmbh|corp|corporation|company|co|group|holdings?|ooo|s\.?a|b\.?v)\b\.?/g, ' ')
+    .replace(/[^a-z0-9Ѐ-ӿ]+/g, ' ').trim();
+}
+function ymIndex(v, isEnd) {
+  const nowI = new Date().getUTCFullYear() * 12 + new Date().getUTCMonth();
+  if (!v || /present|now|current/i.test(String(v))) return isEnd ? nowI : null;
+  const m = String(v).match(/^(\d{4})(?:-(\d{1,2}))?/);
+  if (!m) return isEnd ? nowI : null;
+  return +m[1] * 12 + (m[2] ? +m[2] - 1 : isEnd ? 11 : 0);
+}
+const ymText = i => `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`;
+const monthName = ym => { const m = String(ym || '').match(/^(\d{4})-(\d{2})/); return m ? ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][+m[2] - 1] + ' ' + m[1] : String(ym || ''); };
+// Shared employers or schools with overlapping dates, found without the AI.
+function sharedPeriods(appItems, refItems, field) {
+  const out = [];
+  for (const a of appItems || []) for (const b of refItems || []) {
+    const na = normCo(a[field]), nb = normCo(b[field]);
+    if (!na || !nb || (na !== nb && !(na.length > 3 && nb.length > 3 && (na.startsWith(nb + ' ') || nb.startsWith(na + ' '))))) continue;
+    const s1 = ymIndex(a.start, false), s2 = ymIndex(b.start, false), e1 = ymIndex(a.end, true), e2 = ymIndex(b.end, true);
+    if (s1 == null || s2 == null) continue;
+    const from = Math.max(s1, s2), to = Math.min(e1, e2);
+    if (from > to) continue;
+    out.push({kind: field === 'school' ? 'school' : 'work', name: b[field], from: ymText(from), to: ymText(to), applicantTitle: a.title || a.degree || '', refereeTitle: b.title || b.degree || ''});
+  }
+  return out.sort((x, y) => x.from.localeCompare(y.from));
+}
+function prefillGuess(shared) {
+  const w = shared.find(x => x.kind === 'work'), sc = shared.find(x => x.kind === 'school');
+  if (w) {
+    const senior = /\b(ceo|cto|cpo|coo|cfo|chief|head|vp|vice president|director|founder|partner|president)\b/i;
+    const both = /founder/i.test(w.applicantTitle) && /founder/i.test(w.refereeTitle);
+    const rel = both ? 'Co-founder' : senior.test(w.refereeTitle) && !senior.test(w.applicantTitle) ? 'Manager' : 'Colleague';
+    return {relation: rel, since: w.from, basis: `Both at ${w.name} from ${monthName(w.from)}.`};
+  }
+  if (sc) return {relation: 'Other', since: sc.from, basis: `Both studied at ${sc.name} from ${monthName(sc.from)}.`};
+  return {relation: '', since: '', basis: 'Nothing shared is visible on the two LinkedIn profiles.'};
+}
+
+async function refPrefill(env, user, body) {
+  const row = await getCase(env, user);
+  if (!row) throw fail('no_case', 400, 'Save the case first');
+  const c = caseOut(row);
+  const ref = await linkedin({url: body.url}, env);
+  const li = c.data.li && Array.isArray(c.data.li.experience) && c.data.li.experience.length ? c.data.li : null;
+  const p = c.data.profile || {};
+  const appExp = li ? li.experience : (p.roles || []);
+  const appEdu = (li && li.education) || (p.education || []).map(e => ({school: e.school, degree: e.degree, start: e.year, end: e.year}));
+  const shared = sharedPeriods(appExp, ref.experience, 'company').concat(sharedPeriods(appEdu, ref.education, 'school'));
+  let out = prefillGuess(shared);
+  try {
+    const prompt = `Today is ${today()}.
+APPLICANT: ${JSON.stringify({name: p.name || (li && li.name), headline: p.headline || (li && li.headline), experience: appExp.slice(0, 15).map(x => ({title: x.title, company: x.company, start: x.start, end: x.end})), education: appEdu.slice(0, 6)}).slice(0, 6000)}
+REFEREE: ${JSON.stringify({name: ref.name, headline: ref.headline, about: String(ref.about || '').slice(0, 600), experience: (ref.experience || []).slice(0, 15).map(x => ({title: x.title, company: x.company, start: x.start, end: x.end, description: String(x.description || '').slice(0, 200)})), education: (ref.education || []).slice(0, 6)}).slice(0, 7000)}
+SHARED PERIODS FOUND BY MATCHING COMPANY AND SCHOOL NAMES: ${JSON.stringify(shared.slice(0, 6))}`;
+    const ai = await askJson(env, PREFILL_SYSTEM, prompt, {quick: true, max: 800, schema: PREFILL_SCHEMA});
+    if (ai && typeof ai === 'object') out = ai;
+  } catch (e) { console.log('prefill ai failed', String(e && e.message || e).slice(0, 200)); }
+  let relation = RELATIONS.includes(out.relation) ? out.relation : '';
+  let since = String(out.since || '').trim();
+  if (/^\d{4}$/.test(since)) since += '-01';
+  const sm = since.match(/^(\d{4})-(\d{1,2})/);
+  since = sm ? `${sm[1]}-${sm[2].padStart(2, '0')}` : '';
+  if (since && ymIndex(since, false) > ymIndex('', true)) since = '';
+  return {relation, since, basis: sentences(out.basis || '', 220), shared: shared.slice(0, 4), name: ref.name || '', headline: ref.headline || ''};
+}
+
 /* ---------- Google sign-in check ---------- */
 async function verifyGoogle(request, env) {
   const m = (request.headers.get('Authorization') || '').match(/^Bearer\s+(.+)$/i);
