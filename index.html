@@ -754,18 +754,23 @@ function refVerdict(c) {
   return `<div class="verdict ${esc(c.verdict)}"><b>${label}</b>${who ? ' · ' + who : ''}${peak}
     ${grouped ? list('Rule not met', (c.blockers || []).map(b => b.detail)) + list('Needs checking', c.needsChecking) + list('Looks fine', c.looksFine) : list('', c.reasons)}</div>`;
 }
+// A referee card opens up (relation, since, check button) once their LinkedIn profile has been read, or if it already has answers.
+function refOpen(r) { return !!(r.revealed || r.check || r.relation || r.since || (!r.prefilling && r.prefillFor)); }
+// Different people checked, counted by LinkedIn profile.
+function refsChecked() { return new Set(S.referees.filter(r => r.check && liKey(r.url)).map(r => liKey(r.url))).size; }
 const RELS = ['Manager', 'Co-founder', 'Colleague', 'Investor', 'Client', 'Collaborator', 'Board member', 'Other'];
 function vReferees() {
   const ref = (r, n) => {
     const c = r.check;
     return `<div class="ref"><div class="row" style="justify-content:space-between"><h3>Referee ${n + 1}</h3>${S.referees.length > 1 ? `<button class="lnk" data-act="delref" data-id="${esc(r.id)}">Remove</button>` : ''}</div>
       <div class="g" style="margin-top:10px">
-        <div class="field full"><label>LinkedIn profile</label><input class="inp" data-act="ref" data-k="url" data-id="${esc(r.id)}" value="${esc(r.url)}" placeholder="linkedin.com/in/name"></div>
-        <div class="field"><label>How they know you</label><select class="inp" data-act="ref" data-k="relation" data-id="${esc(r.id)}"><option value="">Choose</option>${RELS.map(x => `<option${x === r.relation ? ' selected' : ''}>${x}</option>`).join('')}</select></div>
+        <div class="field full"><label>LinkedIn profile</label><input class="inp" data-act="ref" data-k="url" data-id="${esc(r.id)}" value="${esc(r.url)}" placeholder="Paste their LinkedIn link, e.g. linkedin.com/in/name"></div>
+        ${refOpen(r) ? `<div class="field"><label>How they know you</label><select class="inp" data-act="ref" data-k="relation" data-id="${esc(r.id)}"><option value="">Choose</option>${RELS.map(x => `<option${x === r.relation ? ' selected' : ''}>${x}</option>`).join('')}</select></div>
         <div class="field"><label>Since</label><input class="inp" type="month" data-act="ref" data-k="since" data-id="${esc(r.id)}" value="${esc(r.since)}"></div>
         <div class="field"><label>&nbsp;</label><button class="btn ghost" data-act="checkref" data-id="${esc(r.id)}" ${r.checking ? 'disabled' : ''}>${r.checking ? 'Checking...' : c ? 'Check again' : 'Check this referee'}</button></div>
-        <div class="field full"><label>What they could speak about</label><input class="inp" data-act="ref" data-k="topic" data-id="${esc(r.id)}" value="${esc(r.topic)}" placeholder="e.g. the payments platform we built at Acme"></div>
+        <div class="field full"><label>What they could speak about</label><input class="inp" data-act="ref" data-k="topic" data-id="${esc(r.id)}" value="${esc(r.topic)}" placeholder="e.g. the payments platform we built at Acme"></div>` : ''}
       </div>
+      ${!refOpen(r) && !r.prefilling && r.url && !liOk(r.url) ? `<p class="err">Use a LinkedIn profile link like linkedin.com/in/name</p>` : ''}
       ${r.prefilling ? `<p class="small muted" style="margin:12px 0 0">Reading their profile to fill in how you know each other</p>${barHtml('pre:' + r.id, 'Reading their profile', true)}` : ''}
       ${!r.prefilling && r.basis ? `<p class="small muted" style="margin:10px 0 0">${r.auto && (r.auto.relation || r.auto.since) ? `<b style="color:var(--ink)">Filled in from your two LinkedIn profiles:</b> ${esc(r.basis)} Change it if it's not right.` : `${esc(r.basis)} Please fill these in yourself.`}</p>` : ''}
       ${r.checking ? barHtml('ref:' + r.id, 'Checking this referee', true) : ''}
@@ -779,7 +784,7 @@ function vReferees() {
     <div class="note" style="margin-top:16px">What we look for: senior people (founder, C-level, VP, head of a function, partner at a tech investor) at product-led technology companies rather than consultancies or agencies, from three different organisations, and not family or people who report to you. We only read their public profile and never contact them.</div>
     <div style="margin-top:16px">${S.referees.map(ref).join('')}</div>
     <button class="btn ghost sm" style="margin-top:12px" data-act="addref">Add another referee</button>
-    <div class="cta"><button class="btn" data-act="to-result">See your result</button><button class="lnk" data-act="back-gaps">Back</button></div></div>`;
+    <div class="cta"><button class="btn" data-act="to-result" ${refsChecked() >= 3 ? '' : 'disabled'}>See your result</button><button class="lnk" data-act="back-gaps">Back</button>${refsChecked() >= 3 ? '' : `<span class="small muted">Check at least 3 referees to continue · ${refsChecked()} of 3 checked</span>`}</div></div>`;
 }
 
 /* ---- 9. Result ---- */
@@ -991,16 +996,18 @@ const prefillTimers = {};
 function schedulePrefill(id, now) { clearTimeout(prefillTimers[id]); prefillTimers[id] = setTimeout(() => prefillRef(id), now ? 0 : 900); }
 async function prefillRef(id) {
   const r = S.referees.find(x => x.id === id);
-  if (!r || !USER || !liOk(r.url) || r.prefilling) return;
+  if (!r || !liOk(r.url) || r.prefilling) return;
+  if (!USER) { r.revealed = true; save(); return render(); }
   const key = liKey(r.url);
-  if (!key || r.prefillFor === key) return;
+  if (!key || r.prefillFor === key) { if (!r.revealed) { r.revealed = true; save(); render(); } return; }
+  if (r.prefillFor) { r.relation = ''; r.since = ''; r.topic = ''; r.auto = {}; } // a different person: their answers start empty
   r.prefilling = true; r.prefillFor = key; r.basis = ''; barStart('pre:' + id, EST.prefill); render();
   let p = null;
   try { await pushCase(); p = await api('/referee/prefill', {url: r.url}, true); } catch (e) { p = null; }
   const cur = S.referees.find(x => x.id === id);
   barDone('pre:' + id);
   if (!cur) return render();
-  cur.prefilling = false;
+  cur.prefilling = false; cur.revealed = true;
   if (liKey(cur.url) !== key) { cur.prefillFor = ''; save(); render(); return schedulePrefill(id, true); } // link changed meanwhile
   if (p) {
     cur.auto = cur.auto || {};
@@ -1088,7 +1095,7 @@ document.addEventListener('click', e => {
     case 'addref': S.referees.push(newRef()); save(); render(); break;
     case 'delref': S.referees = S.referees.filter(x => x.id !== id); save(); render(); break;
     case 'checkref': checkRef(id); break;
-    case 'to-result': setStep('result'); break;
+    case 'to-result': if (refsChecked() < 3) { toast('Check at least 3 referees first.'); break; } setStep('result'); break;
     case 'back-referees': setStep('referees'); break;
     case 'request-call': requestCall(); break;
     case 'mycasefile': $('#app').innerHTML = caseFile({number: S.caseNumber, email: USER && USER.email, updatedAt: Date.now(), data: snapshot()}, [], {back: 'closefile'}); window.scrollTo(0, 0); break;
@@ -1130,7 +1137,7 @@ document.addEventListener('change', e => {
     const k = el.dataset.k;
     r[k] = el.value;
     if (k === 'relation' || k === 'since') r.auto = {...(r.auto || {}), [k]: false}; // the person's own answer wins
-    if (k === 'url') { r.check = null; schedulePrefill(r.id, true); }
+    if (k === 'url') { if (liKey(el.value) !== r.prefillFor) r.check = null; if (!liOk(el.value)) { save(); return render(); } schedulePrefill(r.id, true); }
     save(); return;
   }
   if (a === 'adminstatus') { api('/admin/status', {id: el.dataset.id, status: el.value}, true).then(() => toast('Status saved')).catch(x => toast(errText(x))); return; }
@@ -1143,7 +1150,11 @@ document.addEventListener('input', e => {
     const r = S.referees.find(x => x.id === el.dataset.id); if (!r) return;
     const k = el.dataset.k;
     if (k === 'url' || k === 'topic') r[k] = el.value;
-    if (k === 'url') { if (liKey(el.value) !== r.prefillFor) { r.check = null; } schedulePrefill(r.id); }
+    if (k === 'url') {
+      if (liKey(el.value) !== r.prefillFor) r.check = null;
+      if (!el.value.trim()) { Object.assign(r, {revealed: false, basis: '', prefillFor: '', relation: '', since: '', topic: '', auto: {}}); clearTimeout(prefillTimers[r.id]); save(); return render(); }
+      schedulePrefill(r.id);
+    }
     save();
   }
 });
